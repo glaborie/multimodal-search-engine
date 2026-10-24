@@ -99,6 +99,28 @@ captions removed that crutch and the result reversed.
 Weights are tuned on one half of the golden set and validated on the other,
 **split by asset** so an image's captions never straddle the split.
 
+Two golden-set defects were found and fixed during development, and both
+inflated hybrid. They chain, and the second hides the first:
+
+| Golden set | queries/half | queries/asset | dense R@1 | hybrid R@1 | Apparent result |
+|---|---|---|---|---|---|
+| only `caption_0` (the indexed text) | — | 1.0 | 0.830 | 0.980 | hybrid +15 |
+| split bug kept only `caption_0` | 150 | 0.5 | 0.720 | 0.853 | hybrid +12 |
+| **all 5 captions, split fixed** | **750** | **2.5** | **0.727** | **0.744** | **hybrid +1.7** |
+
+The second row is the instructive one. The split bug dropped captions 2..M of
+every asset — no asset leaked across the split, so isolation held — but the
+only captions that survived were the ones *indexed into the payload*, so the
+self-match leak returned through the back door while the split still looked
+correct. The tell is the **queries-per-asset ratio**: 150 queries over 300
+assets is 0.5 captions per image, which is impossible for a set built from
+five captions each.
+
+`tests/test_golden.py` now asserts the split invariant — no asset on both
+sides, both halves covering every asset, every caption of an asset kept
+together — so a half that silently shrinks fails the suite instead of
+producing a beautiful, meaningless number.
+
 ### Fusion weight sweep (full set, 1500 queries)
 
 Weights are `(lexical, dense)` in prefetch declaration order, at `k=2`.
