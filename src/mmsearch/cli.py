@@ -196,7 +196,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--strategy", default="hybrid", choices=["dense", "hybrid", "rerank", "similar", "diverse"]
     )
-    p.add_argument("--fusion", default="rrf", choices=["rrf", "dbsf", "rrf_weighted"])
+    p.add_argument(
+        "--fusion",
+        default="rrf_weighted",
+        choices=["rrf", "dbsf", "rrf_weighted"],
+        help="rrf = Qdrant's server default (equal weights); "
+        "rrf_weighted = explicit Rrf(k, weights) using the tuned defaults; "
+        "dbsf = distribution-based fusion",
+    )
     p.add_argument("--using", default="siglip")
     p.add_argument("--limit", type=int, default=10)
     p.set_defaults(func=cmd_search)
@@ -217,7 +224,11 @@ def main(argv: list[str] | None = None) -> int:
         help="split the golden set by asset, so weights can be tuned on one half "
         "and validated on the other",
     )
-    p.add_argument("--fusion", default="rrf")
+    p.add_argument(
+        "--fusion",
+        default="rrf_weighted",
+        choices=["rrf", "dbsf", "rrf_weighted"],
+    )
     p.add_argument(
         "--weights",
         type=float,

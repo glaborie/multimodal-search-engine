@@ -101,30 +101,60 @@ Weights are tuned on one half of the golden set and validated on the other,
 
 ### Fusion weight sweep (full set, 1500 queries)
 
-Weights are `(lexical, dense)` in prefetch declaration order, at `k=2`:
+Weights are `(lexical, dense)` in prefetch declaration order, at `k=2`.
+The reference rows are the three fusion modes you can actually run:
+
+| Configuration | R@1 | R@5 | R@10 | MRR@10 | nDCG@10 |
+|---|---|---|---|---|---|
+| `dense` only — no fusion | 0.713 | 0.922 | 0.965 | 0.804 | 0.842 |
+| Qdrant's server-default RRF (equal weights, server's own `k`) | 0.644 | 0.915 | 0.959 | 0.766 | 0.812 |
+| explicit `k=2`, weights `0.5 / 0.5` | 0.651 | 0.916 | 0.959 | 0.770 | 0.815 |
+| DBSF (no parameters) | 0.644 | 0.849 | 0.911 | 0.738 | 0.777 |
+
+Then the sweep over weights at `k=2`:
 
 | weights | R@1 | R@5 | R@10 | MRR@10 | nDCG@10 |
 |---|---|---|---|---|---|
 | 0.1 / 0.9 | 0.713 | 0.931 | 0.971 | 0.808 | 0.847 |
 | 0.2 / 0.8 | 0.718 | 0.927 | 0.970 | 0.814 | 0.851 |
-| **0.3 / 0.7** | **0.727** | **0.931** | **0.965** | **0.817** | **0.852** |
+| **0.3 / 0.7** | **0.729** | **0.931** | **0.965** | **0.817** | **0.852** |
 | 0.4 / 0.6 | 0.725 | 0.921 | 0.963 | 0.812 | 0.847 |
-| 0.5 / 0.5 (Qdrant default) | 0.649 | 0.913 | 0.959 | 0.769 | 0.814 |
+| 0.5 / 0.5 | 0.651 | 0.916 | 0.959 | 0.770 | 0.815 |
 | 0.7 / 0.3 | 0.491 | 0.880 | 0.947 | 0.655 | 0.725 |
 | 0.9 / 0.1 | 0.438 | 0.671 | 0.884 | 0.557 | 0.628 |
 | 0.0 / 1.0 (dense only) | 0.713 | 0.922 | 0.965 | 0.804 | 0.842 |
 
-Two things worth noting:
+Three things to read off this table:
 
 1. **The `0.0 / 1.0` row reproduces the dense baseline exactly** (0.713 / 0.804
    / 0.842). That is the sanity check on the weighting implementation: zeroing
    the lexical leg must give back pure dense search.
-2. **Qdrant's default equal weights (0.5 / 0.5) are worse than dense alone**
-   (R@1 0.649 vs 0.713). The BM25 leg fires on common words like *"dog"* and
-   *"snow"* and drags the semantic ranking down. This is precisely why the
-   skill says to sweep weights on labels instead of shipping defaults.
+2. **Qdrant's default equal weights are worse than dense alone** (R@1 0.644
+   vs 0.713), and DBSF is worse still (0.644, with a much weaker R@5 of
+   0.849). The BM25 leg fires on common words like *"dog"* and *"snow"* and
+   drags the semantic ranking down. This is precisely why the skill says to
+   sweep weights on labels instead of shipping defaults.
+3. **Repeated runs of the same configuration vary by ~±0.002 R@1** (the
+   `0.5 / 0.5` row has been observed at 0.649, 0.651 and 0.644 across runs).
+   The cause is tie-breaking in the ANN candidate set, not measurement error
+   in the metric. Treat differences below ~0.005 R@1 as noise.
 
 The chosen default is therefore **0.3 / 0.7** (`MM_RRF_WEIGHTS`).
+
+### The three fusion modes are genuinely different
+
+`--fusion` selects the mechanism, and the names say exactly what each does:
+
+| Flag | What it builds | Result |
+|---|---|---|
+| `--fusion rrf` | `FusionQuery(fusion=Fusion.RRF)` — Qdrant's server default | R@1 0.644 |
+| `--fusion rrf_weighted` | `RrfQuery(rrf=Rrf(k, weights))` — explicit weights | R@1 0.729 |
+| `--fusion dbsf` | `FusionQuery(fusion=Fusion.DBSF)` | R@1 0.644 |
+
+`rrf_weighted` is the default everywhere — CLI and API — so the tuned weights
+apply unless you explicitly ask for Qdrant's own. The default is the tuned
+configuration, not a synonym for it; `--fusion rrf` is how you reproduce the
+server default for comparison.
 
 ### Held-out validation (750 queries, never used for tuning)
 

@@ -43,7 +43,11 @@ class SearchRequest:
     asset_id: str | None = None  # seed for `similar`
     strategy: Strategy = "hybrid"
     limit: int = 10
-    fusion: FusionMode = "rrf"
+    # "rrf"        -> Qdrant's server-side default RRF (equal weights)
+    # "rrf_weighted" -> explicit Rrf(k, weights), weights from the request
+    #                  or the engine's tuned defaults
+    # "dbsf"       -> distribution-based fusion (no parameters)
+    fusion: FusionMode = "rrf_weighted"
     rrf_k: int = 2
     rrf_weights: list[float] | None = None
     candidate_limit: int = 100
@@ -112,10 +116,13 @@ def _fusion_query(
     """
     if req.fusion == "dbsf":
         return models.FusionQuery(fusion=models.Fusion.DBSF)
+    if req.fusion == "rrf":
+        # Qdrant's own default: equal weights, the server's own k.
+        return models.FusionQuery(fusion=models.Fusion.RRF)
     weights = req.rrf_weights or default_weights
-    if req.fusion == "rrf_weighted" or weights:
-        return models.RrfQuery(rrf=models.Rrf(k=req.rrf_k or default_k, weights=weights))
-    return models.FusionQuery(fusion=models.Fusion.RRF)
+    if not weights:
+        return models.FusionQuery(fusion=models.Fusion.RRF)
+    return models.RrfQuery(rrf=models.Rrf(k=req.rrf_k or default_k, weights=weights))
 
 
 class SearchEngine:
