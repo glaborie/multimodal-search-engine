@@ -134,10 +134,10 @@ chosen on the tune half; these numbers are from the holdout half.
 
 | Strategy | R@1 | R@5 | R@10 | MRR@10 | nDCG@10 | Latency |
 |---|---|---|---|---|---|---|
-| `dense` (SigLIP2 only) | 0.727 | 0.927 | 0.964 | 0.815 | 0.850 | 41.0ms |
-| `hybrid` (dense + BM25, weighted RRF 0.3/0.7) | **0.744** | **0.943** | **0.968** | **0.828** | **0.861** | 19.4ms |
+| `dense` (SigLIP2 only) | 0.727 | 0.927 | 0.964 | 0.815 | 0.850 | 20.9ms |
+| `hybrid` (dense + BM25, weighted RRF 0.3/0.7) | **0.744** | **0.943** | **0.969** | **0.828** | **0.862** | 17.4ms |
 
-**+1.7 Recall@1, +1.6 Recall@5, +1.3 MRR@10, +1.1 nDCG@10 over dense alone**,
+**+1.7 Recall@1, +1.6 Recall@5, +1.3 MRR@10, +1.2 nDCG@10 over dense alone**,
 on data that played no part in choosing the weights. That is a modest gain —
 honestly modest — but it is real and it generalizes.
 
@@ -317,8 +317,8 @@ tests/
 ```
 
 ```bash
-make test              # unit tests only
-make test-integration  # against a live Qdrant
+make test              # 23 unit tests (metrics, golden splits, HTTP surface)
+make test-integration  # 8 tests against a live Qdrant
 make test-all
 ```
 
