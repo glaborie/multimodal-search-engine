@@ -1,0 +1,14 @@
+# The API image. The heavy ML stack (torch + transformers) is needed because
+# the service embeds queries on the fly.
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.7
+pydantic-settings>=2.2
+numpy>=1.24
+pillow>=10.0
+qdrant-client>=1.20,<1.21
+huggingface-hub>=0.34,<1.0
+transformers>=4.57
+torch>=2.11
+torchvision>=0.26
+fastembed>=0.9

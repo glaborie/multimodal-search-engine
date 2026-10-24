@@ -1,0 +1,241 @@
+"""Command-line interface.
+
+mmsearch setup                       create collections
+mmsearch index --limit 2000          ingest and embed a dataset
+mmsearch search "a dog on a beach"   query the index
+mmsearch eval --limit 200            measure retrieval quality
+mmsearch describe                    show collection schemas
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+
+from mmsearch.config import get_settings
+from mmsearch.evaluate import build_golden_set, evaluate_strategy, split_golden
+from mmsearch.ingest import index_assets, load_assets
+from mmsearch.schema import (
+    describe,
+    ensure_dense_collection,
+    ensure_rerank_collection,
+    make_client,
+)
+from mmsearch.strategies import SearchEngine, SearchRequest
+
+log = logging.getLogger(__name__)
+
+
+def _setup_logging(verbose: bool) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+
+
+def _client():
+    s = get_settings()
+    return make_client(s.qdrant_url, s.qdrant_api_key, s.qdrant_prefer_grpc)
+
+
+def cmd_setup(args) -> int:
+    s = get_settings()
+    client = _client()
+    ensure_dense_collection(
+        client,
+        s.dense_collection,
+        siglip_dim=s.siglip_dim,
+        siglip_text_dim=s.siglip_dim,
+        datatype=s.dense_datatype,
+    )
+    ensure_rerank_collection(
+        client, s.rerank_collection, colbert_dim=s.colbert_dim, datatype=s.dense_datatype
+    )
+    print(json.dumps(describe(client, s.dense_collection), indent=2, default=str))
+    print(json.dumps(describe(client, s.rerank_collection), indent=2, default=str))
+    return 0
+
+
+def cmd_index(args) -> int:
+    from mmsearch.embeddings import ColBertEncoder, SiglipEncoder
+
+    s = get_settings()
+    client = _client()
+
+    ensure_dense_collection(
+        client,
+        s.dense_collection,
+        siglip_dim=s.siglip_dim,
+        siglip_text_dim=s.siglip_dim,
+        datatype=s.dense_datatype,
+    )
+    ensure_rerank_collection(
+        client, s.rerank_collection, colbert_dim=s.colbert_dim, datatype=s.dense_datatype
+    )
+
+    log.info("loading up to %d assets from %s", args.limit, s.dataset)
+    assets = list(load_assets(s.dataset, s.dataset_split, args.limit))
+    log.info("loaded %d assets", len(assets))
+
+    encoder = SiglipEncoder(s.siglip_model, s.device, s.dtype, s.siglip_batch_size)
+    colbert = ColBertEncoder(s.colbert_model) if not args.no_rerank else None
+
+    stats = index_assets(
+        client,
+        assets,
+        encoder,
+        dense_collection=s.dense_collection,
+        rerank_collection=s.rerank_collection if colbert else None,
+        colbert=colbert,
+    )
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
+def _engine(with_colbert: bool = False):
+    s = get_settings()
+    client = _client()
+    from mmsearch.embeddings import ColBertEncoder, SiglipEncoder
+
+    encoder = SiglipEncoder(s.siglip_model, s.device, s.dtype, s.siglip_batch_size)
+    colbert = ColBertEncoder(s.colbert_model) if with_colbert else None
+    return SearchEngine(
+        client,
+        dense_collection=s.dense_collection,
+        rerank_collection=s.rerank_collection,
+        encoder=encoder,
+        colbert=colbert,
+        default_weights=s.rrf_weights,
+        rrf_k=s.rrf_k,
+    )
+
+
+def cmd_search(args) -> int:
+    engine = _engine(with_colbert=args.strategy == "rerank")
+    req = SearchRequest(
+        text=args.query,
+        asset_id=args.asset_id,
+        strategy=args.strategy,
+        limit=args.limit,
+        fusion=args.fusion,
+        using=args.using,
+    )
+    resp = engine.search(req)
+    print(f"strategy={resp.strategy} latency={resp.latency_ms:.1f}ms")
+    for note in resp.notes:
+        print(f"  note: {note}")
+    for i, hit in enumerate(resp.hits, start=1):
+        print(f"{i:>3}. [{hit.score:.4f}] {hit.asset_id}  {hit.caption}")
+    return 0
+
+
+def cmd_eval(args) -> int:
+    engine = _engine(with_colbert=False)
+    s = get_settings()
+
+    assets = list(load_assets(s.dataset, s.dataset_split, args.limit))
+    golden = split_golden(build_golden_set(assets, captions_per_asset=args.captions), args.split)
+    print(
+        f"golden set: {len(golden)} queries over {len(assets)} assets "
+        f"(up to {args.captions} captions each, split={args.split})\n"
+    )
+
+    strategies = args.strategies or ["dense", "hybrid"]
+    results = []
+    for strategy in strategies:
+        res = evaluate_strategy(
+            engine,
+            golden,
+            strategy=strategy,
+            ks=s.eval_k,
+            fusion=args.fusion,
+            using=args.using,
+            limit=args.limit,
+            check_ann=args.check_ann,
+            weights=args.weights,
+        )
+        print(res.summary())
+        results.append(res)
+
+    if len(results) > 1:
+        best = max(results, key=lambda r: r.mrr_at_10)
+        print(f"\nbest by MRR@10: {best.strategy}")
+    return 0
+
+
+def cmd_describe(args) -> int:
+    client = _client()
+    s = get_settings()
+    for name in (s.dense_collection, s.rerank_collection):
+        if client.collection_exists(name):
+            print(json.dumps(describe(client, name), indent=2, default=str))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="mmsearch", description=__doc__)
+    parser.add_argument("-v", "--verbose", action="store_true")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("setup", help="create collections").set_defaults(func=cmd_setup)
+
+    p = sub.add_parser("index", help="ingest and embed a dataset")
+    p.add_argument("--limit", type=int, default=2000)
+    p.add_argument("--no-rerank", action="store_true")
+    p.set_defaults(func=cmd_index)
+
+    p = sub.add_parser("search", help="query the index")
+    p.add_argument("query", nargs="?", default=None)
+    p.add_argument(
+        "--asset-id",
+        default=None,
+        help="seed asset for the `similar` (image-to-image) strategy",
+    )
+    p.add_argument(
+        "--strategy", default="hybrid", choices=["dense", "hybrid", "rerank", "similar", "diverse"]
+    )
+    p.add_argument("--fusion", default="rrf", choices=["rrf", "dbsf", "rrf_weighted"])
+    p.add_argument("--using", default="siglip")
+    p.add_argument("--limit", type=int, default=10)
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("eval", help="measure retrieval quality")
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument(
+        "--captions",
+        type=int,
+        default=5,
+        help="golden queries per asset (the dataset has 5 captions each)",
+    )
+    p.add_argument("--strategies", nargs="*", default=None)
+    p.add_argument(
+        "--split",
+        default="all",
+        choices=["all", "tune", "holdout"],
+        help="split the golden set by asset, so weights can be tuned on one half "
+        "and validated on the other",
+    )
+    p.add_argument("--fusion", default="rrf")
+    p.add_argument(
+        "--weights",
+        type=float,
+        nargs=2,
+        default=None,
+        metavar=("LEXICAL", "DENSE"),
+        help="weighted-RRF weights for the two prefetches, in declaration order",
+    )
+    p.add_argument("--using", default="siglip")
+    p.add_argument("--check-ann", action="store_true")
+    p.set_defaults(func=cmd_eval)
+
+    sub.add_parser("describe", help="show collection schemas").set_defaults(func=cmd_describe)
+
+    args = parser.parse_args(argv)
+    _setup_logging(args.verbose)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

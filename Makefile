@@ -1,0 +1,216 @@
+# Multimodal Search Engine — task runner.
+#
+# Everything runs inside WSL (Ubuntu), where the project lives.
+#   wsl.exe -d Ubuntu -- bash -lc 'cd /home/glaborie/multimodal-search-engine && make help'
+#
+# Run `make help` for the target list.
+
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+
+# `uv` lives in the user's bin dir, which a non-login shell does not source.
+export PATH := $(HOME)/.local/bin:$(PATH)
+
+PY := .venv/bin/python
+UV := uv
+COMPOSE := docker compose
+
+# The venv inherits system site-packages, which registers a `langsmith`
+# pytest plugin that imports deepeval -> openai -> distro (not installed).
+# Disable third-party plugin autoload so the suite loads only what it needs.
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD := 1
+
+# --- configuration (override on the command line) ----------------------
+DATASET       ?= jxie/flickr8k
+SPLIT         ?= test
+LIMIT         ?= 1000
+CAPTIONS      ?= 5
+QUERY         ?= two brown dogs playing in the snow
+STRATEGY      ?= hybrid
+FUSION        ?= rrf
+# Host 8100 is already bound by the unrelated `api-api-1` stack on this
+# machine, and 6340 by this project's own Qdrant. 8110 is free.
+PORT          ?= 8110
+HOST          ?= 0.0.0.0
+
+.PHONY: help
+help: ## Show this help
+	@echo "Multimodal Search Engine"
+	@echo ""
+	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
+		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+	@echo ""
+	@echo "Common overrides: LIMIT=500 CAPTIONS=5 QUERY=\"...\" STRATEGY=dense"
+
+# --- environment --------------------------------------------------------
+.PHONY: venv
+venv: ## Create the virtualenv (reuses the system CUDA torch build)
+	$(UV) venv --python 3.10 --system-site-packages .venv
+	$(UV) pip install --no-deps -e .
+	$(UV) pip install -q pytest ruff
+
+.PHONY: install
+install: venv ## Install runtime dependencies
+	$(UV) pip install -q "qdrant-client>=1.20,<1.21" "fastembed>=0.9" \
+		"huggingface-hub>=0.34,<1.0" "transformers>=4.57" "datasets>=4,<5"
+
+# --- stack --------------------------------------------------------------
+.PHONY: up
+up: ## Start Qdrant (docker compose)
+	$(COMPOSE) up -d qdrant
+	@echo "waiting for qdrant..."
+	@until curl -sf http://localhost:6340/readyz >/dev/null 2>&1; do sleep 1; done
+	@curl -s http://localhost:6340/readyz && echo
+
+.PHONY: down
+down: ## Stop the stack and remove volumes
+	$(COMPOSE) down -v
+
+.PHONY: logs
+logs: ## Tail Qdrant logs
+	$(COMPOSE) logs -f qdrant
+
+.PHONY: ps
+ps: ## Show running containers
+	docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+
+# --- indexing -----------------------------------------------------------
+.PHONY: setup
+setup: ## Create the Qdrant collections and indexes
+	$(PY) -m mmsearch.cli setup
+
+.PHONY: ingest
+ingest: ## Embed and index the dataset (LIMIT=1000)
+	$(PY) -m mmsearch.cli index --limit $(LIMIT)
+
+.PHONY: reindex
+reindex: setup ingest ## Recreate collections and re-index from scratch
+
+.PHONY: reset
+reset: ## Delete both collections
+	-curl -s -X DELETE http://localhost:6340/collections/mm_assets >/dev/null
+	-curl -s -X DELETE http://localhost:6340/collections/mm_rerank >/dev/null
+	@echo "collections deleted"
+
+# --- querying -----------------------------------------------------------
+.PHONY: search
+search: ## Query the index (QUERY="..." STRATEGY=hybrid)
+	$(PY) -m mmsearch.cli search "$(QUERY)" --strategy $(STRATEGY) --fusion $(FUSION) --limit 10
+
+.PHONY: eval
+eval: ## Measure retrieval quality (LIMIT=300 CAPTIONS=5)
+	$(PY) -m mmsearch.cli eval --limit $(LIMIT) --captions $(CAPTIONS) \
+		--strategies dense hybrid --check-ann
+
+.PHONY: tune
+tune: ## Sweep fusion weights on the tune half of the golden set
+	@echo "sweeping RRF weights (lexical, dense) on the 'tune' split..."
+	@for w in "0.1 0.9" "0.2 0.8" "0.3 0.7" "0.4 0.6" "0.5 0.5" "0.7 0.3" "0.9 0.1"; do \
+		printf "weights %-9s " "$$w"; \
+		$(PY) -m mmsearch.cli eval --limit $(LIMIT) --captions $(CAPTIONS) \
+			--split tune --strategies hybrid --fusion rrf_weighted --weights $$w 2>/dev/null \
+			| grep -E "^hybrid" ; \
+	done
+
+.PHONY: validate
+validate: ## Validate the tuned weights on the held-out half
+	$(PY) -m mmsearch.cli eval --limit $(LIMIT) --captions $(CAPTIONS) \
+		--split holdout --strategies dense hybrid --check-ann
+
+.PHONY: describe
+describe: ## Show the collection schemas
+	$(PY) -m mmsearch.cli describe
+
+.PHONY: similar
+similar: ## Image-to-image search from a seeded asset (ASSET_ID=...)
+	@test -n "$(ASSET_ID)" || (echo "usage: make similar ASSET_ID=<asset_id>"; exit 1)
+	$(PY) -m mmsearch.cli search --strategy similar --asset-id "$(ASSET_ID)" --limit 10
+
+.PHONY: rerank
+rerank: ## Two-stage late-interaction search (QUERY="...")
+	$(PY) -m mmsearch.cli search "$(QUERY)" --strategy rerank --limit 10
+
+# --- API ----------------------------------------------------------------
+.PHONY: api
+api: ## Start the API in the foreground (PORT=8110)
+	@$(MAKE) --no-print-directory check-port
+	$(PY) -m uvicorn mmsearch.api:app --host $(HOST) --port $(PORT)
+
+.PHONY: api-bg
+api-bg: ## Start the API in the background
+	@$(MAKE) --no-print-directory check-port
+	@nohup $(PY) -m uvicorn mmsearch.api:app --host $(HOST) --port $(PORT) \
+		> /tmp/mmsearch-api.log 2>&1 & echo $$! > /tmp/mmsearch-api.pid
+	@echo "API starting on $(HOST):$(PORT) (pid $$(cat /tmp/mmsearch-api.pid))"
+	@echo "logs: /tmp/mmsearch-api.log"
+
+.PHONY: check-port
+check-port: ## Fail fast if the API port is already bound
+	@if ss -ltn 2>/dev/null | grep -qE ":$(PORT)[[:space:]]"; then \
+		echo "ERROR: host port $(PORT) is already in use."; \
+		echo "       find the owner with: docker ps --format '{{.Names}} {{.Ports}}' | grep :$(PORT)"; \
+		echo "       then re-run with a different port: make api PORT=8210"; \
+		exit 1; \
+	else echo "port $(PORT) is free"; fi
+
+.PHONY: api-stop
+api-stop: ## Stop the background API
+	-@if [ -f /tmp/mmsearch-api.pid ]; then \
+		kill $$(cat /tmp/mmsearch-api.pid) 2>/dev/null && echo "stopped"; \
+		rm -f /tmp/mmsearch-api.pid; \
+	else echo "not running"; fi
+
+.PHONY: api-health
+api-health: ## Check the API health endpoint
+	@curl -s --max-time 20 http://localhost:$(PORT)/health || echo "API not responding"
+
+.PHONY: api-smoke
+api-smoke: ## Smoke-test every API endpoint
+	@echo "--- /health ---";        curl -s --max-time 30 http://localhost:$(PORT)/health
+	@echo ""; echo "--- /schema ---"; curl -s --max-time 30 http://localhost:$(PORT)/schema
+	@echo ""; echo "--- /search/text (hybrid) ---"
+	@curl -s --max-time 90 -X POST http://localhost:$(PORT)/search/text \
+		-H 'Content-Type: application/json' \
+		-d '{"query":"$(QUERY)","strategy":"hybrid","limit":3}'
+	@echo ""; echo "--- /search/similar (image-to-image) ---"
+	@ASSET=$$(curl -s --max-time 90 -X POST http://localhost:$(PORT)/search/text \
+		-H 'Content-Type: application/json' \
+		-d '{"query":"$(QUERY)","strategy":"dense","limit":1}' \
+		| python -c "import sys,json; print(json.load(sys.stdin)['hits'][0]['asset_id'])"); \
+	curl -s --max-time 90 -X POST http://localhost:$(PORT)/search/similar \
+		-H 'Content-Type: application/json' \
+		-d "{\"asset_id\":\"$$ASSET\",\"limit\":3}"
+	@echo ""
+
+# --- tests --------------------------------------------------------------
+.PHONY: test
+test: ## Run unit tests (no external services needed)
+	$(PY) -m pytest tests -q -p no:cacheprovider -m "not integration"
+
+.PHONY: test-integration
+test-integration: ## Run integration tests against a live Qdrant
+	MM_RUN_INTEGRATION=1 $(PY) -m pytest tests/test_qdrant_integration.py -q -p no:cacheprovider
+
+.PHONY: test-all
+test-all: test test-integration ## Run every test
+
+.PHONY: lint
+lint: ## Lint the source tree
+	ruff check src/ tests/
+
+.PHONY: fmt
+fmt: ## Auto-fix lint issues and normalise formatting
+	ruff check --fix src/ tests/
+	ruff format src/ tests/
+
+# --- housekeeping -------------------------------------------------------
+.PHONY: clean
+clean: ## Remove caches and build artifacts
+	rm -rf .pytest_cache .ruff_cache **/__pycache__ src/*.egg-info
+	find . -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+
+.PHONY: smoke
+smoke: ## Full end-to-end check against a running stack
+	@$(MAKE) --no-print-directory api-health
+	@$(MAKE) --no-print-directory describe
+	@$(MAKE) --no-print-directory search

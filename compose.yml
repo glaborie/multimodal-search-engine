@@ -1,0 +1,59 @@
+# The full local stack: Qdrant + the API.
+#
+#   docker compose up -d
+#   curl -X POST localhost:8100/search/text \
+#        -H 'Content-Type: application/json' \
+#        -d '{"query":"two brown dogs playing in the snow","strategy":"hybrid"}'
+#
+# Every service is local; there is no cloud account involved anywhere.
+
+name: mmsearch
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.20.0
+    container_name: mmsearch_qdrant
+    ports:
+      # Host ports deliberately avoid 6333 (rag-llmops-platform) and
+      # 6335 (video-search-system), which are already in use on this host.
+      - "6340:6333"
+      - "6341:6334"
+    volumes:
+      - qdrant-storage:/qdrant/storage
+    environment:
+      QDRANT__SERVICE__API_KEY: ${MM_QDRANT_API_KEY:-}
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && echo -e \"GET /readyz HTTP/1.1\\r\\nhost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && cat <&3' | grep -q 'healthz check passed'"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mmsearch_api
+    command: python -m uvicorn mmsearch.api:app --host 0.0.0.0 --port 8100
+    ports:
+      # Host 8100 is bound by the unrelated `api-api-1` stack on this
+      # machine; 8110 is free. Override with MM_API_PORT.
+      - "${MM_API_PORT:-8110}:8100"
+    environment:
+      MM_QDRANT_URL: http://qdrant:6333
+      MM_SIGLIP_MODEL: ${MM_SIGLIP_MODEL:-google/siglip2-base-patch16-256}
+      MM_DENSE_DATATYPE: ${MM_DENSE_DATATYPE:-turbo16}
+      # CPU-only by default; set to "cuda" and add a GPU runtime to the
+      # service to use the accelerator.
+      MM_DEVICE: ${MM_DEVICE:-cpu}
+    volumes:
+      - hf-cache:/hf-cache
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  qdrant-storage:
+  hf-cache:
