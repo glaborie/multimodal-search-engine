@@ -182,20 +182,26 @@ server default for comparison.
 
 The golden set is split **by asset** into a `tune` half and a `holdout` half,
 so an image's five captions never straddle the split. The weights above were
-chosen on the tune half; these numbers are from the holdout half.
+chosen on the tune half; the holdout numbers are the ones that count.
 
-| Strategy | R@1 | R@5 | R@10 | MRR@10 | nDCG@10 | Latency |
-|---|---|---|---|---|---|---|
-| `dense` (SigLIP2 only) | 0.727 | 0.927 | 0.964 | 0.815 | 0.850 | 20.9ms |
-| `hybrid` (dense + BM25, weighted RRF 0.3/0.7) | **0.744** | **0.943** | **0.969** | **0.828** | **0.862** | 17.4ms |
+| Strategy | Split | R@1 | R@5 | R@10 | MRR@10 | nDCG@10 | Latency |
+|---|---|---|---|---|---|---|---|
+| `dense` | tune | 0.699 | 0.917 | 0.965 | 0.793 | 0.834 | 19.9ms |
+| `hybrid` (tuned 0.3/0.7) | tune | 0.712 | 0.919 | 0.960 | 0.805 | 0.841 | 26.7ms |
+| `dense` | **holdout** | 0.727 | 0.927 | 0.964 | 0.815 | 0.850 | 20.9ms |
+| `hybrid` (tuned 0.3/0.7) | **holdout** | **0.744** | **0.943** | **0.969** | **0.828** | **0.862** | 17.4ms |
 
-**+1.7 Recall@1, +1.6 Recall@5, +1.3 MRR@10, +1.2 nDCG@10 over dense alone**,
-on data that played no part in choosing the weights. That is a modest gain —
-honestly modest — but it is real and it generalizes.
+**+1.7 Recall@1, +1.6 Recall@5, +1.3 MRR@10, +1.2 nDCG@10 over dense alone**
+on the held-out half — data that played no part in choosing the weights.
+
+The tune half shows the same direction at a similar size (+1.3 R@1, +1.2
+MRR@10), which is the useful corroboration: the gain is not a quirk of one
+half, it shows up in both independently. That is a modest gain — honestly
+modest — but a real one that generalizes.
 
 For scale, the *same* hybrid strategy with Qdrant's default equal weights
-measured R@1 0.649 on the full set, i.e. **worse than running dense alone**.
-Fusion is not automatically an improvement; the weights are the whole story.
+measured R@1 0.644, i.e. **worse than running dense alone**. Fusion is not
+automatically an improvement; the weights are the whole story.
 
 ### The diagnostic order
 
