@@ -15,6 +15,7 @@ htmlcov/
 # Local data / models
 data/
 *.log
+mlflow.db
 
 # Env
 .env
@@ -25,3 +26,9 @@ data/
 .vscode/
 .idea/
 .DS_Store
+
+# skills
+.skills/
+
+# Scratch
+TODO.md
