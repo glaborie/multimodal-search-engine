@@ -235,6 +235,22 @@ held-out caption and `expectations.relevant_asset_ids` is the correct image.
 Re-running an evaluation merges into the existing dataset instead of creating
 a new one, so a seven-config weight sweep uploads the 600 records once.
 
+**Per-query traces fill the run's Evaluations tab.** The run is created before
+the queries run, and each query is traced as a `RETRIEVER` span stamped with
+that run id (`mlflow.sourceRun`). Its retrieved asset ids are the span output,
+and `hit_at_1`, `reciprocal_rank` and `ndcg_at_10` are logged as assessments on
+the span. That is what the Evaluations tab reads: a run whose metrics exist but
+whose queries were never traced has an empty tab, with nothing per-query to
+show. Runs created before this wiring (`d1c4e09d…`, `24863bf1…`) are in that
+state and stay that way — re-run the evaluation to get a run with traces.
+
+Each trace costs one write, so `--no-trace` turns per-query tracing off when
+only the aggregate metrics matter:
+
+```bash
+.venv/bin/python -m mmsearch.cli eval --dataset-name flickr8k-golden-holdout --no-trace
+```
+
 `make dataset-sync` materialises the tune and holdout datasets once, from the
 corpus. `make experiment` then sweeps weights and validates against the
 stored records — no Hugging Face download and no image decode, so the

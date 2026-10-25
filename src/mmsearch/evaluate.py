@@ -22,6 +22,7 @@ Metrics:
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import random
@@ -113,11 +114,27 @@ def ndcg_at_k(retrieved: list[str], relevant: set[str], k: int = 10) -> float:
     return dcg / idcg if idcg > 0 else 0.0
 
 
+def eval_run_name(strategy: str, params: dict[str, Any]) -> str:
+    """The run name an evaluation with these settings gets.
+
+    Kept separate from :func:`log_to_mlflow` because the run has to exist
+    *before* the queries are traced, and its name depends on the strategy and
+    the split, not on the metrics.
+    """
+    run_name = strategy
+    if params.get("split"):
+        run_name += f"-{params['split']}"
+    if params.get("weights_lexical") is not None:
+        run_name += f"-w{params['weights_lexical']}:{params.get('weights_dense')}"
+    return run_name
+
+
 def log_to_mlflow(
     result: EvalResult,
     params: dict[str, Any],
     tags: dict[str, Any] | None = None,
     dataset: str | None = None,
+    run_id: str | None = None,
 ) -> str | None:
     """Log an evaluation result to MLflow as a run.
 
@@ -126,6 +143,10 @@ def log_to_mlflow(
     is the name of the managed golden-set dataset to link as the run's input,
     which is what makes the experiment's Datasets tab list the run. Returns
     the run id, or None when tracking is off.
+
+    Pass ``run_id`` when the run was already created (and its queries traced)
+    before the metrics were known; the metrics and late params are then added
+    to that run instead of a new one.
     """
     from mmsearch import mlflow_tracking
 
@@ -150,14 +171,12 @@ def log_to_mlflow(
     if dataset:
         all_params["golden_dataset"] = dataset
 
-    run_name = f"{result.strategy}"
-    if all_params.get("split"):
-        run_name += f"-{all_params['split']}"
-    if all_params.get("weights_lexical") is not None:
-        run_name += f"-w{all_params['weights_lexical']}:{all_params.get('weights_dense')}"
+    if run_id:
+        mlflow_tracking.finish_eval_run(run_id, metrics=metrics, params=all_params)
+        return run_id
 
     return mlflow_tracking.log_eval_run(
-        run_name=run_name,
+        run_name=eval_run_name(result.strategy, all_params),
         params=all_params,
         metrics=metrics,
         tags={**(tags or {}), "kind": "eval"},
@@ -213,8 +232,16 @@ def evaluate_strategy(
     check_ann: bool = False,
     weights: list[float] | None = None,
     n_boot: int = 1000,
+    trace_run_id: str | None = None,
 ) -> EvalResult:
-    """Run a strategy over the golden set and score it."""
+    """Run a strategy over the golden set and score it.
+
+    When ``trace_run_id`` names an MLflow run, every query is traced inside a
+    span associated with that run and its per-query metrics are logged as
+    assessments on that trace. That is what fills the run's Evaluations tab:
+    a run whose metrics exist but whose queries were never traced has an empty
+    tab, because there is nothing per-query to show.
+    """
     from mmsearch.strategies import SearchRequest
 
     ks = ks or [1, 5, 10]
@@ -223,6 +250,7 @@ def evaluate_strategy(
     ndcg_sum = 0.0
     latencies: list[float] = []
     ann_overlap_sum = 0.0
+    traced: list[tuple[str | None, str | None, dict[str, float]]] = []
     per_query: dict[str, list[float]] = {
         **{f"recall_at_{k}": [] for k in ks},
         "mrr_at_10": [],
@@ -238,7 +266,17 @@ def evaluate_strategy(
             using=using,
             rrf_weights=weights,
         )
-        resp = engine.search(req)
+        if trace_run_id:
+            from mmsearch import mlflow_tracking
+
+            resp, trace_id, span_id = mlflow_tracking.trace_query(
+                trace_run_id,
+                query=case.query,
+                strategy=strategy,
+                fn=functools.partial(engine.search, req),
+            )
+        else:
+            resp, trace_id, span_id = engine.search(req), None, None
         retrieved = [h.asset_id for h in resp.hits if h.asset_id]
         latencies.append(resp.latency_ms)
 
@@ -252,6 +290,18 @@ def evaluate_strategy(
         ndcg = ndcg_at_k(retrieved, case.relevant_ids, k=10)
         ndcg_sum += ndcg
         per_query["ndcg_at_10"].append(ndcg)
+        if trace_id:
+            traced.append(
+                (
+                    trace_id,
+                    span_id,
+                    {
+                        "hit_at_1": recall_at_k(retrieved, case.relevant_ids, 1),
+                        "reciprocal_rank": rr,
+                        "ndcg_at_10": ndcg,
+                    },
+                )
+            )
 
         # ANN-vs-exact: the same query run twice — once approximate, once
         # with exact=true. The overlap between the two result lists is the
@@ -294,6 +344,10 @@ def evaluate_strategy(
     )
     if check_ann:
         result.ann_recall_at_10 = ann_overlap_sum / n
+    if traced:
+        from mmsearch import mlflow_tracking
+
+        mlflow_tracking.log_query_scores(traced, run_id=trace_run_id)
     return result
 
 

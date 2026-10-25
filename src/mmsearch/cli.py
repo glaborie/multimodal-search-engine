@@ -23,6 +23,7 @@ from mmsearch import mlflow_tracking
 from mmsearch.config import get_settings
 from mmsearch.evaluate import (
     build_golden_set,
+    eval_run_name,
     evaluate_strategy,
     golden_to_records,
     load_golden_dataset,
@@ -189,10 +190,37 @@ def cmd_eval(args) -> int:
 
     strategies = args.strategies or ["dense", "hybrid"]
     results = []
-    # Bulk evaluation logs one run per strategy; tracing each of its
-    # thousands of queries would bury the Traces tab.
+    base_params = {
+        "fusion": args.fusion,
+        "rrf_k": s.rrf_k,
+        "weights_lexical": args.weights[0] if args.weights else None,
+        "weights_dense": args.weights[1] if args.weights else None,
+        "using": args.using,
+        "limit": args.limit,
+        "split": split,
+        "dataset": s.dataset,
+        "dataset_split": s.dataset_split,
+        "model": s.siglip_model,
+        "collection": s.dense_collection,
+        "captions_per_asset": None if args.dataset_name else args.captions,
+    }
+    # Bulk evaluation logs one run per strategy. ``tracing_disabled`` suppresses
+    # the generic per-search trace (engine.search would emit one); the eval
+    # loop writes its own per-query traces, associated with the run, so the
+    # run's Evaluations tab has a row per query.
     with mlflow_tracking.tracing_disabled():
         for strategy in strategies:
+            run_id = None
+            if not args.no_mlflow:
+                run_id = mlflow_tracking.start_eval_run(
+                    eval_run_name(
+                        strategy if args.fusion == "rrf" else f"{strategy}/{args.fusion}",
+                        base_params,
+                    ),
+                    params=base_params,
+                    tags={"golden_split": split, "kind": "eval"},
+                    dataset=dataset_name,
+                )
             res = evaluate_strategy(
                 engine,
                 golden,
@@ -203,6 +231,7 @@ def cmd_eval(args) -> int:
                 limit=args.limit,
                 check_ann=args.check_ann,
                 weights=args.weights,
+                trace_run_id=None if (args.no_mlflow or args.no_trace) else run_id,
             )
             print(res.summary())
             results.append(res)
@@ -210,22 +239,10 @@ def cmd_eval(args) -> int:
             if not args.no_mlflow:
                 run_id = log_to_mlflow(
                     res,
-                    params={
-                        "fusion": args.fusion,
-                        "rrf_k": s.rrf_k,
-                        "weights_lexical": args.weights[0] if args.weights else None,
-                        "weights_dense": args.weights[1] if args.weights else None,
-                        "using": args.using,
-                        "limit": args.limit,
-                        "split": split,
-                        "dataset": s.dataset,
-                        "dataset_split": s.dataset_split,
-                        "model": s.siglip_model,
-                        "collection": s.dense_collection,
-                        "captions_per_asset": None if args.dataset_name else args.captions,
-                    },
+                    params=base_params,
                     tags={"golden_split": split},
                     dataset=dataset_name,
+                    run_id=run_id,
                 )
                 if run_id:
                     print(f"      -> mlflow run {run_id}")
@@ -400,6 +417,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--using", default="siglip")
     p.add_argument("--check-ann", action="store_true")
+    p.add_argument(
+        "--no-trace",
+        action="store_true",
+        help="do not trace individual queries; the run then has metrics but an "
+        "empty Evaluations tab (one trace per query is written otherwise)",
+    )
     # SUPPRESS so that omitting the flag here does not overwrite the
     # top-level --no-mlflow value with the subparser's default.
     p.add_argument("--no-mlflow", action="store_true", default=argparse.SUPPRESS)

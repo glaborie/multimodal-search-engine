@@ -211,20 +211,21 @@ def _scalar(value: Any) -> Any:
     return str(value)
 
 
-def log_eval_run(
+def start_eval_run(
     run_name: str,
     params: dict[str, Any],
-    metrics: dict[str, Any],
     tags: dict[str, Any] | None = None,
     dataset: str | None = None,
 ) -> str | None:
-    """Log one evaluation as an MLflow run. Returns the run id, or None.
+    """Create an evaluation run and return its id, or None when tracking is off.
+
+    The run is created *before* the queries run, not after: per-query traces
+    are associated with the run they belong to while they are produced, which
+    is what fills the run's Evaluations tab. Metrics are added later by
+    :func:`finish_eval_run`.
 
     Uses ``MlflowClient`` rather than the fluent API so nothing touches a
     process-global active run - safe to call from concurrent workers.
-
-    ``dataset`` names a managed evaluation dataset; when given, the run is
-    linked to it as an input, which is what populates the Datasets tab.
     """
     if not enabled():
         return None
@@ -239,17 +240,52 @@ def log_eval_run(
         run_id = run.info.run_id
         for key, value in params.items():
             client.log_param(run_id, key, _scalar(value))
-        for key, value in metrics.items():
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                client.log_metric(run_id, key, float(value))
         if dataset:
             _link_dataset(client, run_id, dataset)
-        client.set_terminated(run_id, RunStatus.to_string(RunStatus.FINISHED))
-        log.info("logged mlflow run %s (%s)", run_id, run_name)
         return run_id
     except Exception as exc:  # noqa: BLE001 - tracking must not raise
-        log.warning("failed to log mlflow run %r: %s", run_name, exc)
+        log.warning("failed to start mlflow run %r: %s", run_name, exc)
         return None
+
+
+def finish_eval_run(
+    run_id: str | None,
+    metrics: dict[str, Any] | None = None,
+    params: dict[str, Any] | None = None,
+) -> None:
+    """Log the run's metrics (and any late params) and mark it finished."""
+    if not enabled() or not run_id:
+        return
+
+    try:
+        client = mlflow.MlflowClient(tracking_uri=_state["tracking_uri"])
+        for key, value in (params or {}).items():
+            client.log_param(run_id, key, _scalar(value))
+        for key, value in (metrics or {}).items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                client.log_metric(run_id, key, float(value))
+        client.set_terminated(run_id, RunStatus.to_string(RunStatus.FINISHED))
+        log.info("logged mlflow run %s", run_id)
+    except Exception as exc:  # noqa: BLE001 - tracking must not raise
+        log.warning("failed to finish mlflow run %s: %s", run_id, exc)
+
+
+def log_eval_run(
+    run_name: str,
+    params: dict[str, Any],
+    metrics: dict[str, Any],
+    tags: dict[str, Any] | None = None,
+    dataset: str | None = None,
+) -> str | None:
+    """Log one complete evaluation as an MLflow run. Returns the run id, or None.
+
+    ``dataset`` names a managed evaluation dataset; when given, the run is
+    linked to it as an input, which is what populates the Datasets tab.
+    """
+    run_id = start_eval_run(run_name, params, tags=tags, dataset=dataset)
+    if run_id:
+        finish_eval_run(run_id, metrics=metrics)
+    return run_id
 
 
 # --------------------------------------------------------------------------
@@ -447,6 +483,112 @@ def trace_call(fn, *args, **kwargs):
     except Exception as exc:  # noqa: BLE001
         log.warning("mlflow trace failed (%s) - returning untraced result", exc)
         return fn(*args, **kwargs)
+
+
+def _span_best_effort(span, method: str, *args, **kwargs) -> None:
+    """Set a span input/output/attribute without ever failing the query."""
+    try:
+        getattr(span, method)(*args, **kwargs)
+    except Exception:  # noqa: BLE001 - span decoration is cosmetic
+        pass
+
+
+def trace_query(run_id: str | None, *, query: str, strategy: str, fn):
+    """Run one evaluation query as a span associated with ``run_id``.
+
+    This is the per-query half of an evaluation run: the span's inputs are the
+    held-out query, its outputs the retrieved asset ids, and the span's trace
+    is stamped with ``mlflow.sourceRun = run_id`` so the run's Evaluations tab
+    can find it. ``start_span(run_id=...)`` also routes the trace to the run's
+    experiment, so it is visible even when the process has another experiment
+    active.
+
+    Returns ``(response, trace_id, span_id)``. The ids are None when tracing
+    is off; a tracing failure degrades to an untraced query, but an exception
+    raised by ``fn`` always propagates (a failed search is not a failed trace).
+    """
+    if not enabled() or not run_id:
+        return fn(), None, None
+
+    try:
+        span_cm = mlflow.start_span(
+            name="search", span_type="RETRIEVER", run_id=run_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not start eval trace (%s) - running untraced", exc)
+        return fn(), None, None
+
+    response = None
+    trace_id = span_id = None
+    try:
+        with span_cm as span:
+            _span_best_effort(span, "set_inputs", {"query": query, "strategy": strategy})
+            response = fn()  # a search error propagates from here
+            # The metrics read the top 10; storing the whole requested depth
+            # (up to 200 ids) would make each trace 20x larger without changing
+            # a single number.
+            _span_best_effort(
+                span,
+                "set_outputs",
+                {
+                    "asset_ids": [
+                        h.asset_id for h in getattr(response, "hits", [])[:10] if h.asset_id
+                    ]
+                },
+            )
+            _span_best_effort(span, "set_attribute", "search.strategy", strategy)
+            _span_best_effort(span, "set_attribute", "search.latency_ms", round(float(response.latency_ms), 3))
+            _span_best_effort(span, "set_attribute", "search.hits", len(response.hits))
+            trace_id, span_id = span.trace_id, span.span_id
+    except Exception as exc:  # noqa: BLE001
+        if response is None:
+            raise
+        log.warning("eval trace failed (%s) - query was untraced", exc)
+    return response, trace_id, span_id
+
+
+def log_query_scores(
+    records: list[tuple[str | None, str | None, dict[str, float]]],
+    *,
+    run_id: str | None,
+) -> None:
+    """Attach per-query retrieval metrics to the traces they were computed on.
+
+    ``records`` holds ``(trace_id, span_id, scores)`` from
+    :func:`trace_query`. Each score becomes an MLflow assessment, and each
+    assessment is stamped with the run id it belongs to
+    (``mlflow.assessment.sourceRunId``) — the run's Evaluations tab filters on
+    that key, so without it the traces are visible but the scores are not.
+
+    Traces are exported asynchronously, so the queue is flushed once before the
+    assessments are written. Logging feedback for a trace the server has not
+    seen yet fails with ``RESOURCE_DOES_NOT_EXIST``.
+    """
+    if not enabled() or not run_id:
+        return
+    pending = [(t, s, v) for t, s, v in records if t]
+    if not pending:
+        return
+
+    from mlflow.entities.assessment import AssessmentSource
+    from mlflow.tracing.constant import AssessmentMetadataKey
+
+    flush_trace()
+    source = AssessmentSource(source_type="CODE", source_id="mmsearch-eval")
+    for trace_id, span_id, scores in pending:
+        for name, value in scores.items():
+            try:
+                mlflow.log_feedback(
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    name=name,
+                    value=float(value),
+                    source=source,
+                    metadata={AssessmentMetadataKey.SOURCE_RUN_ID: run_id},
+                )
+            except Exception as exc:  # noqa: BLE001 - assessments are cosmetic
+                log.warning("could not log %s for trace %s: %s", name, trace_id, exc)
+                return
 
 
 def flush_trace():
