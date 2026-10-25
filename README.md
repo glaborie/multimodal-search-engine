@@ -215,6 +215,30 @@ Flickr8k captions are short and generic, so a held-out caption shares almost
 all of its vocabulary with the indexed one; that is the regime where BM25
 gains least.
 
+### Tracking runs, traces and datasets in MLflow
+
+`make eval`, `make tune` and `make validate` log to the MLflow stack on
+:5001. Three things show up there:
+
+- **Runs** — one per (strategy, split, weights), with R@k, MRR, nDCG, latency
+  and the bootstrap CI bounds as metrics, and the configuration as params.
+- **Traces** — one span per live search request from the API or CLI, so a bad
+  result can be opened and inspected rather than guessed at.
+- **Datasets** — the golden set itself, recorded as an MLflow managed
+  evaluation dataset: `flickr8k-golden-tune` and `flickr8k-golden-holdout`,
+  600 queries each. Every run is linked to the dataset it was measured on, so
+  the Datasets tab answers *"which queries produced this number?"* — not just
+  *"what was the number?"*.
+
+Dataset records use MLflow's evaluation schema: `inputs.query` is the
+held-out caption and `expectations.relevant_asset_ids` is the correct image.
+Re-running an evaluation merges into the existing dataset instead of creating
+a new one, so a seven-config weight sweep uploads the 600 records once.
+
+```
+http://localhost:5001/#/experiments/1/datasets
+```
+
 ### The diagnostic order
 
 Quality issues are attributed to the right layer, cheapest check first:

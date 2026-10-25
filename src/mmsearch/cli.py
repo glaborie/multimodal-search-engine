@@ -19,7 +19,13 @@ from pathlib import Path
 
 from mmsearch import mlflow_tracking
 from mmsearch.config import get_settings
-from mmsearch.evaluate import build_golden_set, evaluate_strategy, log_to_mlflow, split_golden
+from mmsearch.evaluate import (
+    build_golden_set,
+    evaluate_strategy,
+    golden_to_records,
+    log_to_mlflow,
+    split_golden,
+)
 from mmsearch.ingest import index_assets, load_asset, load_assets
 from mmsearch.schema import (
     describe,
@@ -146,6 +152,21 @@ def cmd_eval(args) -> int:
         f"(up to {args.captions} held-out captions each, split={args.split})\n"
     )
 
+    # Record the golden set as an MLflow managed dataset so the Datasets tab
+    # shows the queries each run was measured on, not just aggregate metrics.
+    dataset_name = None
+    if not args.no_mlflow:
+        candidate = f"{s.dataset.split('/')[-1]}-golden-{args.split}"
+        dataset = mlflow_tracking.ensure_golden_dataset(
+            candidate, golden_to_records(golden)
+        )
+        if dataset:
+            dataset_name = dataset["name"]
+            print(
+                f"golden dataset: {dataset['name']} "
+                f"({dataset['records']} records, id {dataset['dataset_id']})\n"
+            )
+
     strategies = args.strategies or ["dense", "hybrid"]
     results = []
     # Bulk evaluation logs one run per strategy; tracing each of its
@@ -184,6 +205,7 @@ def cmd_eval(args) -> int:
                         "captions_per_asset": args.captions,
                     },
                     tags={"golden_split": args.split},
+                    dataset=dataset_name,
                 )
                 if run_id:
                     print(f"      -> mlflow run {run_id}")

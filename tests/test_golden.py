@@ -108,3 +108,32 @@ def test_golden_case_relevant_ids_is_a_set():
     case = GoldenCase(query="q", relevant_ids={"a", "b"})
     assert isinstance(case.relevant_ids, set)
     assert len(case.relevant_ids) == 2
+
+
+def test_golden_to_records_uses_inputs_and_expectations():
+    from mmsearch.evaluate import golden_to_records
+
+    golden = [
+        GoldenCase(query="held out one", relevant_ids={"a"}),
+        GoldenCase(query="held out two", relevant_ids={"b"}),
+    ]
+    records = golden_to_records(golden)
+    assert records == [
+        {
+            "inputs": {"query": "held out one"},
+            "expectations": {"relevant_asset_ids": ["a"]},
+        },
+        {
+            "inputs": {"query": "held out two"},
+            "expectations": {"relevant_asset_ids": ["b"]},
+        },
+    ]
+
+
+def test_golden_records_never_contain_the_indexed_caption():
+    from mmsearch.evaluate import golden_to_records
+
+    assets = [FakeAsset("a", "indexed a", ["held a1", "held a2"])]
+    records = golden_to_records(build_golden_set(assets, captions_per_asset=5))
+    assert [r["inputs"]["query"] for r in records] == ["held a1", "held a2"]
+    assert all(r["inputs"]["query"] != "indexed a" for r in records)

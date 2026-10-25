@@ -216,11 +216,15 @@ def log_eval_run(
     params: dict[str, Any],
     metrics: dict[str, Any],
     tags: dict[str, Any] | None = None,
+    dataset: str | None = None,
 ) -> str | None:
     """Log one evaluation as an MLflow run. Returns the run id, or None.
 
     Uses ``MlflowClient`` rather than the fluent API so nothing touches a
     process-global active run - safe to call from concurrent workers.
+
+    ``dataset`` names a managed evaluation dataset; when given, the run is
+    linked to it as an input, which is what populates the Datasets tab.
     """
     if not enabled():
         return None
@@ -238,12 +242,78 @@ def log_eval_run(
         for key, value in metrics.items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 client.log_metric(run_id, key, float(value))
+        if dataset:
+            _link_dataset(client, run_id, dataset)
         client.set_terminated(run_id, RunStatus.to_string(RunStatus.FINISHED))
         log.info("logged mlflow run %s (%s)", run_id, run_name)
         return run_id
     except Exception as exc:  # noqa: BLE001 - tracking must not raise
         log.warning("failed to log mlflow run %r: %s", run_name, exc)
         return None
+
+
+# --------------------------------------------------------------------------
+# Golden-set datasets
+# --------------------------------------------------------------------------
+
+
+def ensure_golden_dataset(
+    name: str,
+    records: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Create or update the experiment's managed golden-set dataset.
+
+    Records are the ``{"inputs": ..., "expectations": ...}`` dicts MLflow's
+    evaluation datasets expect. Re-running an evaluation is idempotent:
+    ``merge_records`` dedupes by record digest, and an existing dataset with
+    the same record count is left untouched so a seven-config weight sweep
+    does not re-upload the same 4000 queries seven times.
+
+    Returns ``{"name", "dataset_id", "records"}``, or None when tracking is
+    off. Never raises: a dataset is observability metadata, not a result.
+    """
+    if not enabled() or not records:
+        return None
+
+    try:
+        from mlflow.genai.datasets import create_dataset, search_datasets
+
+        experiment_id = _state["experiment_id"]
+        existing = search_datasets(
+            experiment_ids=experiment_id, filter_string=f"name = '{name}'"
+        )
+        if existing:
+            dataset = existing[0]
+            if len(dataset.to_df()) != len(records):
+                dataset.merge_records(records)
+        else:
+            dataset = create_dataset(name=name, experiment_id=experiment_id)
+            dataset.merge_records(records)
+        log.info("golden dataset %r ready (%d records)", name, len(records))
+        return {
+            "name": dataset.name,
+            "dataset_id": dataset.dataset_id,
+            "records": len(records),
+        }
+    except Exception as exc:  # noqa: BLE001 - tracking must not raise
+        log.warning("could not record golden dataset %r: %s", name, exc)
+        return None
+
+
+def _link_dataset(client, run_id: str, name: str) -> None:
+    """Attach the named managed dataset to a run as an input."""
+    from mlflow.entities import DatasetInput
+    from mlflow.genai.datasets import search_datasets
+
+    found = search_datasets(
+        experiment_ids=_state["experiment_id"], filter_string=f"name = '{name}'"
+    )
+    if not found:
+        return
+    client.log_inputs(
+        run_id,
+        datasets=[DatasetInput(dataset=found[0]._to_mlflow_entity())],
+    )
 
 
 def log_artifact_text(run_id: str, name: str, text: str) -> None:

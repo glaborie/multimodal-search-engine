@@ -117,11 +117,14 @@ def log_to_mlflow(
     result: EvalResult,
     params: dict[str, Any],
     tags: dict[str, Any] | None = None,
+    dataset: str | None = None,
 ) -> str | None:
     """Log an evaluation result to MLflow as a run.
 
     The metric names are the same ones the CLI prints, so a run in the
-    MLflow UI can be read straight against a terminal transcript. Returns
+    MLflow UI can be read straight against a terminal transcript. ``dataset``
+    is the name of the managed golden-set dataset to link as the run's input,
+    which is what makes the experiment's Datasets tab list the run. Returns
     the run id, or None when tracking is off.
     """
     from mmsearch import mlflow_tracking
@@ -144,6 +147,8 @@ def log_to_mlflow(
     all_params = dict(params)
     all_params["strategy"] = result.strategy
     all_params["n_queries"] = result.n_queries
+    if dataset:
+        all_params["golden_dataset"] = dataset
 
     run_name = f"{result.strategy}"
     if all_params.get("split"):
@@ -156,6 +161,7 @@ def log_to_mlflow(
         params=all_params,
         metrics=metrics,
         tags={**(tags or {}), "kind": "eval"},
+        dataset=dataset,
     )
 
 
@@ -316,6 +322,25 @@ def build_golden_set(assets, captions_per_asset: int = 1) -> list[GoldenCase]:
                 )
             )
     return golden
+
+
+def golden_to_records(golden: list[GoldenCase]) -> list[dict]:
+    """Convert golden cases into MLflow evaluation-dataset records.
+
+    MLflow's managed datasets use ``inputs`` for what is fed to the system
+    under test and ``expectations`` for the ground truth. Here the input is
+    the query text and the expectation is the set of asset ids that count as
+    a correct hit, which is exactly what the retriever is scored against.
+    Storing it in MLflow means the Datasets tab shows the queries a run was
+    measured on, instead of a run that only carries aggregate metrics.
+    """
+    return [
+        {
+            "inputs": {"query": case.query},
+            "expectations": {"relevant_asset_ids": sorted(case.relevant_ids)},
+        }
+        for case in golden
+    ]
 
 
 def split_golden(golden: list[GoldenCase], mode: str) -> list[GoldenCase]:
