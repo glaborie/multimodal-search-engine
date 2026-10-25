@@ -138,6 +138,19 @@ rerank: ## Two-stage late-interaction search (QUERY="...")
 DATASET_NAME  ?= flickr8k-golden-holdout
 GOLDEN_TUNE   ?= flickr8k-golden-tune
 
+# A bare `mlflow` command uses MLflow's default local store (sqlite:///mlflow.db
+# in the current directory), not the server on :5001. That file exists here, so
+# `mlflow datasets list --experiment-id 1` prints an empty table instead of the
+# two golden sets. Exporting the URI makes every mlflow command run through
+# this Makefile talk to the same server the app and the tracking code use.
+MLFLOW_URI            ?= http://localhost:5001
+MLFLOW_EXPERIMENT_ID  ?= 1
+export MLFLOW_TRACKING_URI := $(MLFLOW_URI)
+
+.PHONY: mlflow-datasets
+mlflow-datasets: ## List datasets via the MLflow CLI (not the default local store)
+	$(PY) -m mlflow datasets list --experiment-id $(MLFLOW_EXPERIMENT_ID)
+
 .PHONY: datasets
 datasets: ## List stored MLflow golden datasets
 	$(PY) -m mmsearch.cli dataset list

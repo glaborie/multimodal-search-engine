@@ -244,6 +244,22 @@ experiment is reproducible and starts in seconds.
 http://localhost:5001/#/experiments/1/datasets
 ```
 
+**Reading them from the CLI.** A bare `mlflow` command uses MLflow's default
+local store — `sqlite:///mlflow.db` in the current directory — not the server on
+:5001. That file exists in this checkout, so
+`mlflow datasets list --experiment-id 1` prints an empty table (no error) while
+the two datasets sit on the server. Point the CLI at the same store:
+
+```bash
+make mlflow-datasets                                  # wrapped, does it for you
+MLFLOW_TRACKING_URI=http://localhost:5001 mlflow datasets list --experiment-id 1
+```
+
+Two datasets is expected, not duplication: `flickr8k-golden-tune` is the half
+the weights are swept on, `flickr8k-golden-holdout` the half they are validated
+on. A run is linked to the one it was scored against, which is why the tune
+runs and the validation runs show different datasets.
+
 ### The diagnostic order
 
 Quality issues are attributed to the right layer, cheapest check first:
@@ -367,6 +383,7 @@ make tune              # sweep fusion weights on the tune split
 make validate          # score on the held-out split
 make dataset-sync      # build the tune/holdout golden datasets once
 make datasets          # list stored MLflow datasets
+make mlflow-datasets   # same, through the mlflow CLI on the right server
 make dataset-show      # print records (DATASET_NAME=... LIMIT=10)
 make eval-dataset      # score one stored dataset (DATASET_NAME=...)
 make tune-dataset      # sweep weights against the stored tune dataset

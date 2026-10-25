@@ -19,6 +19,7 @@ graphify-out/
 data/
 *.log
 mlflow.db
+mlruns/
 
 # Env
 .env
