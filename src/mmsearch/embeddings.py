@@ -63,10 +63,10 @@ class SiglipEncoder:
         }[self.dtype]
 
         log.info("loading SigLIP2 %s on %s (%s)", self.model_name, self.device, self.dtype)
-        self.processor = AutoProcessor.from_pretrained(self.model_name)
-        self.model = AutoModel.from_pretrained(self.model_name, torch_dtype=self._dtype).to(
-            self.device
-        )
+        self.processor = AutoProcessor.from_pretrained(self.model_name, use_fast=True)
+        self.model = AutoModel.from_pretrained(
+            self.model_name, torch_dtype=self._dtype
+        ).to(self.device)
         self.model.eval()
 
     # -- encoding ----------------------------------------------------

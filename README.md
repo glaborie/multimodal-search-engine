@@ -85,83 +85,90 @@ CLIP-family model, so `float16` would be a quiet quality regression here.
 
 ## Measured results
 
-Flickr8k test split, 1000 images × 5 independent human captions. Each caption
-is a natural-language query whose correct answer is the image it describes —
-a free, unbiased golden set.
-
-**Methodology note.** An earlier version of this README reported hybrid
-beating dense by +15 Recall@1 points. That number was wrong, and the reason
-is worth recording: the first evaluation used only `caption_0` per image —
-the caption that is *literally the stored payload text*. BM25 was near-trivially
-matching the query against the exact string it had indexed. Using all five
-captions removed that crutch and the result reversed.
+Flickr8k test split, 300 images × 5 independent human captions. One caption per
+image is indexed as the payload text; the other **four are held out** and used
+only as queries, so no query string ever appears in the index. 1200 queries in
+total, 600 per half.
 
 Weights are tuned on one half of the golden set and validated on the other,
 **split by asset** so an image's captions never straddle the split.
 
-Two golden-set defects were found and fixed during development, and both
-inflated hybrid. They chain, and the second hides the first:
+**Methodology note.** Earlier versions of this README reported hybrid beating
+dense, first by +15 Recall@1 and then by +1.7. Both numbers were wrong, and
+both came from the same leak: a query that is also the indexed caption lets
+BM25 match the answer verbatim. Three successive golden-set defects kept
+re-introducing it:
 
-| Golden set | queries/half | queries/asset | dense R@1 | hybrid R@1 | Apparent result |
+| Golden set | queries/half | per asset | dense R@1 | hybrid R@1 | Apparent result |
 |---|---|---|---|---|---|
 | only `caption_0` (the indexed text) | — | 1.0 | 0.830 | 0.980 | hybrid +15 |
 | split bug kept only `caption_0` | 150 | 0.5 | 0.720 | 0.853 | hybrid +12 |
-| **all 5 captions, split fixed** | **750** | **2.5** | **0.727** | **0.744** | **hybrid +1.7** |
+| 5 captions, including `caption_0` | 750 | 2.5 | 0.727 | 0.744 | hybrid +1.7 |
+| **held-out captions only (current)** | **600** | **2.0** | **0.695** | **0.695** | **no gain** |
 
-The second row is the instructive one. The split bug dropped captions 2..M of
-every asset — no asset leaked across the split, so isolation held — but the
-only captions that survived were the ones *indexed into the payload*, so the
-self-match leak returned through the back door while the split still looked
-correct. The tell is the **queries-per-asset ratio**: 150 queries over 300
-assets is 0.5 captions per image, which is impossible for a set built from
-five captions each.
+The second row is the split bug. It dropped captions 2..M of every asset, so
+asset isolation held — but the only surviving captions were the ones *indexed
+into the payload*, so the self-match leak returned through the back door while
+the split still looked correct. The tell is the **queries-per-asset ratio**:
+150 queries over 300 assets is 0.5 captions per image, which is impossible for
+a set built from five captions each.
 
-`tests/test_golden.py` now asserts the split invariant — no asset on both
-sides, both halves covering every asset, every caption of an asset kept
-together — so a half that silently shrinks fails the suite instead of
-producing a beautiful, meaningless number.
+The third row is subtler and survived longer. Using all five captions still
+included `caption_0`, so one query in five was the exact indexed string. That
+was enough to keep a small, entirely fake hybrid edge. The fix is therefore
+structural rather than arithmetic: `build_golden_set` reads `alt_captions`
+only, and a test asserts `asset.caption` never becomes a query.
 
-### Fusion weight sweep (full set, 1500 queries)
+Fixing that exposed one more bug worth naming. `split_golden` assigned buckets
+with `order % 2` over *queries*; with four held-out captions per asset, every
+asset's first query lands on an odd index, so the whole set went to `holdout`
+and `tune` came back empty (`0q` in the sweep). Buckets are now assigned per
+asset, and the suite asserts both halves are non-empty.
+
+### Fusion weight sweep (tune half, 600 queries)
 
 Weights are `(lexical, dense)` in prefetch declaration order, at `k=2`.
 The reference rows are the three fusion modes you can actually run:
 
 | Configuration | R@1 | R@5 | R@10 | MRR@10 | nDCG@10 |
 |---|---|---|---|---|---|
-| `dense` only — no fusion | 0.713 | 0.922 | 0.965 | 0.804 | 0.842 |
-| Qdrant's server-default RRF (equal weights, server's own `k`) | 0.644 | 0.915 | 0.959 | 0.766 | 0.812 |
-| explicit `k=2`, weights `0.5 / 0.5` | 0.651 | 0.916 | 0.959 | 0.770 | 0.815 |
-| DBSF (no parameters) | 0.644 | 0.849 | 0.911 | 0.738 | 0.777 |
+| `dense` only — no fusion | 0.730 | 0.928 | 0.962 | 0.816 | 0.850 |
+| Qdrant's server-default RRF (equal weights, server's own `k`) | 0.588 | 0.913 | 0.958 | 0.732 | 0.786 |
+| explicit `k=2`, weights `0.5 / 0.5` | 0.588 | 0.912 | 0.958 | 0.732 | 0.786 |
+| DBSF (no parameters) | 0.578 | 0.830 | 0.902 | 0.691 | 0.738 |
 
-Then the sweep over weights at `k=2`:
+Then the sweep over weights at `k=2` (95% bootstrap CI on R@1):
 
-| weights | R@1 | R@5 | R@10 | MRR@10 | nDCG@10 |
+| weights | R@1 [95% CI] | R@5 | R@10 | MRR@10 | nDCG@10 |
 |---|---|---|---|---|---|
-| 0.1 / 0.9 | 0.713 | 0.931 | 0.971 | 0.808 | 0.847 |
-| 0.2 / 0.8 | 0.718 | 0.927 | 0.970 | 0.814 | 0.851 |
-| **0.3 / 0.7** | **0.729** | **0.931** | **0.965** | **0.817** | **0.852** |
-| 0.4 / 0.6 | 0.725 | 0.921 | 0.963 | 0.812 | 0.847 |
-| 0.5 / 0.5 | 0.651 | 0.916 | 0.959 | 0.770 | 0.815 |
-| 0.7 / 0.3 | 0.491 | 0.880 | 0.947 | 0.655 | 0.725 |
-| 0.9 / 0.1 | 0.438 | 0.671 | 0.884 | 0.557 | 0.628 |
-| 0.0 / 1.0 (dense only) | 0.713 | 0.922 | 0.965 | 0.804 | 0.842 |
+| **0.1 / 0.9** | **0.730** [0.695, 0.765] | 0.928 | 0.967 | 0.817 | 0.852 |
+| 0.2 / 0.8 | 0.723 [0.688, 0.760] | 0.922 | 0.965 | 0.813 | 0.849 |
+| 0.3 / 0.7 | 0.723 [0.688, 0.757] | 0.927 | 0.962 | 0.808 | 0.844 |
+| 0.4 / 0.6 | 0.693 [0.655, 0.727] | 0.918 | 0.962 | 0.788 | 0.829 |
+| 0.5 / 0.5 | 0.588 [0.550, 0.627] | 0.912 | 0.958 | 0.732 | 0.786 |
+| 0.7 / 0.3 | 0.400 [0.360, 0.440] | 0.868 | 0.947 | 0.593 | 0.678 |
+| 0.9 / 0.1 | 0.332 [0.295, 0.368] | 0.613 | 0.885 | 0.474 | 0.564 |
+| 0.0 / 1.0 (dense only) | 0.730 [0.695, 0.765] | 0.928 | 0.962 | 0.816 | 0.850 |
 
 Three things to read off this table:
 
-1. **The `0.0 / 1.0` row reproduces the dense baseline exactly** (0.713 / 0.804
-   / 0.842). That is the sanity check on the weighting implementation: zeroing
+1. **The `0.0 / 1.0` row reproduces the dense baseline exactly** (0.730 / 0.816
+   / 0.850). That is the sanity check on the weighting implementation: zeroing
    the lexical leg must give back pure dense search.
-2. **Qdrant's default equal weights are worse than dense alone** (R@1 0.644
-   vs 0.713), and DBSF is worse still (0.644, with a much weaker R@5 of
-   0.849). The BM25 leg fires on common words like *"dog"* and *"snow"* and
-   drags the semantic ranking down. This is precisely why the skill says to
-   sweep weights on labels instead of shipping defaults.
-3. **Repeated runs of the same configuration vary by ~±0.002 R@1** (the
-   `0.5 / 0.5` row has been observed at 0.649, 0.651 and 0.644 across runs).
-   The cause is tie-breaking in the ANN candidate set, not measurement error
-   in the metric. Treat differences below ~0.005 R@1 as noise.
+2. **Weights 0.1–0.3 are statistically indistinguishable** — their R@1 CIs
+   overlap almost completely. 0.1/0.9 is the nominal maximum, but the sweep
+   cannot resolve it from 0.2 or 0.3; the choice is a defensible default, not
+   a measured win. From 0.4 upward the loss is real, and equal weights are
+   worse than dense alone (0.588 vs 0.730).
+3. **Qdrant's default equal weights underperform dense**, and DBSF is worse
+   still (0.578, with a much weaker R@5 of 0.830). The BM25 leg fires on
+   common words like *"dog"* and *"snow"* and drags the semantic ranking down.
+   This is precisely why weights are swept on labels instead of shipped as
+   defaults.
 
-The chosen default is therefore **0.3 / 0.7** (`MM_RRF_WEIGHTS`).
+The chosen default is therefore **0.1 / 0.9** (`MM_RRF_WEIGHTS`) — the sweep
+maximum, and the least lexical influence that still qualifies as hybrid.
+On this dataset the lexical contribution is at best neutral; see below.
 
 ### The three fusion modes are genuinely different
 
@@ -169,39 +176,44 @@ The chosen default is therefore **0.3 / 0.7** (`MM_RRF_WEIGHTS`).
 
 | Flag | What it builds | Result |
 |---|---|---|
-| `--fusion rrf` | `FusionQuery(fusion=Fusion.RRF)` — Qdrant's server default | R@1 0.644 |
-| `--fusion rrf_weighted` | `RrfQuery(rrf=Rrf(k, weights))` — explicit weights | R@1 0.729 |
-| `--fusion dbsf` | `FusionQuery(fusion=Fusion.DBSF)` | R@1 0.644 |
+| `--fusion rrf` | `FusionQuery(fusion=Fusion.RRF)` — Qdrant's server default | R@1 0.588 |
+| `--fusion rrf_weighted` | `RrfQuery(rrf=Rrf(k, weights))` — explicit weights | R@1 0.730 |
+| `--fusion dbsf` | `FusionQuery(fusion=Fusion.DBSF)` | R@1 0.578 |
 
 `rrf_weighted` is the default everywhere — CLI and API — so the tuned weights
 apply unless you explicitly ask for Qdrant's own. The default is the tuned
 configuration, not a synonym for it; `--fusion rrf` is how you reproduce the
 server default for comparison.
 
-### Held-out validation (750 queries, never used for tuning)
+### Held-out validation (600 queries, never used for tuning)
 
 The golden set is split **by asset** into a `tune` half and a `holdout` half,
-so an image's five captions never straddle the split. The weights above were
-chosen on the tune half; the holdout numbers are the ones that count.
+so an image's four held-out captions never straddle the split. The weights
+above were chosen on the tune half; the holdout numbers are the ones that
+count.
 
-| Strategy | Split | R@1 | R@5 | R@10 | MRR@10 | nDCG@10 | Latency |
+| Strategy | Split | R@1 [95% CI] | R@5 | R@10 | MRR@10 | nDCG@10 | Latency |
 |---|---|---|---|---|---|---|---|
-| `dense` | tune | 0.699 | 0.917 | 0.965 | 0.793 | 0.834 | 19.9ms |
-| `hybrid` (tuned 0.3/0.7) | tune | 0.712 | 0.919 | 0.960 | 0.805 | 0.841 | 26.7ms |
-| `dense` | **holdout** | 0.727 | 0.927 | 0.964 | 0.815 | 0.850 | 20.9ms |
-| `hybrid` (tuned 0.3/0.7) | **holdout** | **0.744** | **0.943** | **0.969** | **0.828** | **0.862** | 17.4ms |
+| `dense` | tune | 0.730 [0.695, 0.765] | 0.928 | 0.962 | 0.816 | 0.850 | 16.1ms |
+| `hybrid` (0.1/0.9) | tune | 0.730 [0.695, 0.765] | 0.928 | 0.967 | 0.817 | 0.852 | 15.4ms |
+| `dense` | **holdout** | **0.695** [0.657, 0.732] | 0.910 | 0.962 | 0.789 | 0.829 | 16.1ms |
+| `hybrid` (0.1/0.9) | **holdout** | **0.695** [0.657, 0.732] | 0.912 | 0.962 | 0.791 | 0.831 | 14.8ms |
 
-**+1.7 Recall@1, +1.6 Recall@5, +1.3 MRR@10, +1.2 nDCG@10 over dense alone**
-on the held-out half — data that played no part in choosing the weights.
+**On the corrected golden set, hybrid no longer beats dense.** R@1 is
+identical on both halves, and the remaining holdout differences are +0.2pt
+R@5, +0.2pt MRR@10 and +0.2pt nDCG@10 — far inside the confidence intervals.
+The +1.7 R@1 previously reported was the indexed-caption leak, not fusion.
 
-The tune half shows the same direction at a similar size (+1.3 R@1, +1.2
-MRR@10), which is the useful corroboration: the gain is not a quirk of one
-half, it shows up in both independently. That is a modest gain — honestly
-modest — but a real one that generalizes.
+Hybrid with Qdrant's default equal weights scored R@1 0.588 on the tune half,
+i.e. **well below dense alone** (0.730). Fusion is not automatically an
+improvement; the weights are the whole story, and here the honest story is
+that the lexical leg is neutral at best.
 
-For scale, the *same* hybrid strategy with Qdrant's default equal weights
-measured R@1 0.644, i.e. **worse than running dense alone**. Fusion is not
-automatically an improvement; the weights are the whole story.
+What would change that: queries whose answer depends on exact wording the
+caption carries and the embedding does not — `"no parking"`, names, numbers.
+Flickr8k captions are short and generic, so a held-out caption shares almost
+all of its vocabulary with the indexed one; that is the regime where BM25
+gains least.
 
 ### The diagnostic order
 
@@ -303,7 +315,7 @@ Every setting is an environment variable with a local default (`MM_` prefix):
 | `MM_DENSE_DATATYPE` | `turbo16` | `float32`/`float16`/`turbo16`/`turbo8`/`turbo4` |
 | `MM_DEVICE` | `auto` | falls back to CPU with fp32 |
 | `MM_RRF_K` | `2` | Qdrant default; tune on labels before weights |
-| `MM_RRF_WEIGHTS` | `[0.3, 0.7]` | weighted-RRF weights, `(lexical, dense)` |
+| `MM_RRF_WEIGHTS` | `[0.1, 0.9]` | weighted-RRF weights, `(lexical, dense)` |
 | `MM_RERANK_CANDIDATE_LIMIT` | `100` | must exceed the final limit |
 
 ---

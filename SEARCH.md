@@ -50,6 +50,13 @@ default from the CLI/UI), `dbsf` (distribution-based, no parameters). Note
 Limitation: the lexical leg only sees the indexed caption text, so it cannot
 match words that were never written down.
 
+Measured honestly, the tuned weights are **0.1 / 0.9** and the lexical leg is
+neutral on this dataset: on held-out captions, hybrid and dense both score
+R@1 0.695 on the validation half, inside overlapping 95% intervals. An
+earlier version of the README claimed hybrid +1.7 R@1; that came from an
+evaluation leak (the query was also the indexed caption), not from fusion.
+See `README.md` for the corrected sweep.
+
 ## `rerank` — precision on top of recall
 
 Two stages. Stage 1 pulls `candidate_limit` (100) dense candidates. Stage 2
@@ -87,9 +94,12 @@ Caveat: `diversity` is not exposed in the HTTP body yet, so via `/ui` and
 
 ## Which to pick
 
-- **`hybrid`** — default; best all-round, and as fast as dense here.
+- **`hybrid`** — the shipped default; matches dense on held-out captions
+  here, and wins when the query carries exact wording the caption also uses
+  (`"no parking"`, names, numbers).
 - **`dense`** — when the query is conceptual, the wording will not appear in
-  captions, or you are going cross-modal.
+  captions, or you are going cross-modal. On Flickr8k it is the better of the
+  two.
 - **`rerank`** — when ordering matters more than latency and the
   distinguishing detail is fine-grained (how many, which colour, who is
   holding what). Pair it with `candidate_limit` >= 100.

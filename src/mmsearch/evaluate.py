@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 from dataclasses import dataclass, field
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -48,9 +50,19 @@ class EvalResult:
     latency_ms_mean: float
     latency_ms_p95: float
     ann_recall_at_10: float | None = None
+    recall_at_ci: dict[int, tuple[float, float]] = field(default_factory=dict)
+    mrr_at_10_ci: tuple[float, float] | None = None
+    ndcg_at_10_ci: tuple[float, float] | None = None
+
+    @staticmethod
+    def _ci(bounds: tuple[float, float] | None) -> str:
+        return f" [{bounds[0]:.3f},{bounds[1]:.3f}]" if bounds else ""
 
     def summary(self) -> str:
-        recalls = "  ".join(f"R@{k}={v:.3f}" for k, v in sorted(self.recall_at.items()))
+        recalls = "  ".join(
+            f"R@{k}={v:.3f}{self._ci(self.recall_at_ci.get(k))}"
+            for k, v in sorted(self.recall_at.items())
+        )
         ann = (
             f"  ann_recall@10={self.ann_recall_at_10:.3f}"
             if self.ann_recall_at_10 is not None
@@ -58,7 +70,8 @@ class EvalResult:
         )
         return (
             f"{self.strategy:<22} {self.n_queries:>5}q  {recalls}  "
-            f"MRR@10={self.mrr_at_10:.3f}  nDCG@10={self.ndcg_at_10:.3f}  "
+            f"MRR@10={self.mrr_at_10:.3f}{self._ci(self.mrr_at_10_ci)}  "
+            f"nDCG@10={self.ndcg_at_10:.3f}  "
             f"lat={self.latency_ms_mean:.1f}ms{ann}"
         )
 
@@ -100,6 +113,87 @@ def ndcg_at_k(retrieved: list[str], relevant: set[str], k: int = 10) -> float:
     return dcg / idcg if idcg > 0 else 0.0
 
 
+def log_to_mlflow(
+    result: EvalResult,
+    params: dict[str, Any],
+    tags: dict[str, Any] | None = None,
+) -> str | None:
+    """Log an evaluation result to MLflow as a run.
+
+    The metric names are the same ones the CLI prints, so a run in the
+    MLflow UI can be read straight against a terminal transcript. Returns
+    the run id, or None when tracking is off.
+    """
+    from mmsearch import mlflow_tracking
+
+    metrics: dict[str, Any] = {f"recall_at_{k}": v for k, v in result.recall_at.items()}
+    metrics["mrr_at_10"] = result.mrr_at_10
+    metrics["ndcg_at_10"] = result.ndcg_at_10
+    metrics["latency_ms_mean"] = result.latency_ms_mean
+    metrics["latency_ms_p95"] = result.latency_ms_p95
+    if result.ann_recall_at_10 is not None:
+        metrics["ann_recall_at_10"] = result.ann_recall_at_10
+    for k, (lo, hi) in result.recall_at_ci.items():
+        metrics[f"recall_at_{k}_ci_low"] = lo
+        metrics[f"recall_at_{k}_ci_high"] = hi
+    if result.mrr_at_10_ci is not None:
+        metrics["mrr_at_10_ci_low"], metrics["mrr_at_10_ci_high"] = result.mrr_at_10_ci
+    if result.ndcg_at_10_ci is not None:
+        metrics["ndcg_at_10_ci_low"], metrics["ndcg_at_10_ci_high"] = result.ndcg_at_10_ci
+
+    all_params = dict(params)
+    all_params["strategy"] = result.strategy
+    all_params["n_queries"] = result.n_queries
+
+    run_name = f"{result.strategy}"
+    if all_params.get("split"):
+        run_name += f"-{all_params['split']}"
+    if all_params.get("weights_lexical") is not None:
+        run_name += f"-w{all_params['weights_lexical']}:{all_params.get('weights_dense')}"
+
+    return mlflow_tracking.log_eval_run(
+        run_name=run_name,
+        params=all_params,
+        metrics=metrics,
+        tags={**(tags or {}), "kind": "eval"},
+    )
+
+
+def bootstrap_ci(
+    per_query: dict[str, list[float]],
+    *,
+    n_boot: int = 1000,
+    seed: int = 0,
+) -> dict[str, tuple[float, float]]:
+    """95% percentile bootstrap confidence interval for each metric's mean.
+
+    A mean over a few hundred queries carries sampling noise: at 150 queries
+    a 1-2 point gap between strategies is well inside it, and a weight sweep
+    picks its maximum by exactly such gaps. Resampling queries with
+    replacement turns that noise into an interval instead of an unstated
+    assumption. The seed is fixed so two runs of the same configuration
+    produce the same interval.
+    """
+    n = len(next(iter(per_query.values()), []))
+    if n == 0:
+        return {name: (0.0, 0.0) for name in per_query}
+
+    rng = random.Random(seed)
+    samples: dict[str, list[float]] = {name: [] for name in per_query}
+    for _ in range(n_boot):
+        idx = [rng.randrange(n) for _ in range(n)]
+        for name, values in per_query.items():
+            samples[name].append(sum(values[i] for i in idx) / n)
+
+    lo_i = int(0.025 * (n_boot - 1))
+    hi_i = int(0.975 * (n_boot - 1))
+    out: dict[str, tuple[float, float]] = {}
+    for name, values in samples.items():
+        values.sort()
+        out[name] = (values[lo_i], values[hi_i])
+    return out
+
+
 def evaluate_strategy(
     engine,
     golden: list[GoldenCase],
@@ -111,6 +205,7 @@ def evaluate_strategy(
     limit: int = 10,
     check_ann: bool = False,
     weights: list[float] | None = None,
+    n_boot: int = 1000,
 ) -> EvalResult:
     """Run a strategy over the golden set and score it."""
     from mmsearch.strategies import SearchRequest
@@ -121,6 +216,11 @@ def evaluate_strategy(
     ndcg_sum = 0.0
     latencies: list[float] = []
     ann_overlap_sum = 0.0
+    per_query: dict[str, list[float]] = {
+        **{f"recall_at_{k}": [] for k in ks},
+        "mrr_at_10": [],
+        "ndcg_at_10": [],
+    }
 
     for case in golden:
         req = SearchRequest(
@@ -136,9 +236,15 @@ def evaluate_strategy(
         latencies.append(resp.latency_ms)
 
         for k in ks:
-            recalls[k] += recall_at_k(retrieved, case.relevant_ids, k)
-        rr_sum += reciprocal_rank(retrieved, case.relevant_ids)
-        ndcg_sum += ndcg_at_k(retrieved, case.relevant_ids, k=10)
+            value = recall_at_k(retrieved, case.relevant_ids, k)
+            recalls[k] += value
+            per_query[f"recall_at_{k}"].append(value)
+        rr = reciprocal_rank(retrieved, case.relevant_ids)
+        rr_sum += rr
+        per_query["mrr_at_10"].append(rr)
+        ndcg = ndcg_at_k(retrieved, case.relevant_ids, k=10)
+        ndcg_sum += ndcg
+        per_query["ndcg_at_10"].append(ndcg)
 
         # ANN-vs-exact: the same query run twice — once approximate, once
         # with exact=true. The overlap between the two result lists is the
@@ -165,6 +271,8 @@ def evaluate_strategy(
     latencies.sort()
     p95 = latencies[min(int(len(latencies) * 0.95), len(latencies) - 1)] if latencies else 0.0
 
+    ci = bootstrap_ci(per_query, n_boot=n_boot) if golden else {}
+
     result = EvalResult(
         strategy=strategy if fusion == "rrf" else f"{strategy}/{fusion}",
         n_queries=len(golden),
@@ -173,6 +281,9 @@ def evaluate_strategy(
         ndcg_at_10=ndcg_sum / n,
         latency_ms_mean=sum(latencies) / n,
         latency_ms_p95=p95,
+        recall_at_ci={k: ci[f"recall_at_{k}"] for k in ks} if ci else {},
+        mrr_at_10_ci=ci.get("mrr_at_10"),
+        ndcg_at_10_ci=ci.get("ndcg_at_10"),
     )
     if check_ann:
         result.ann_recall_at_10 = ann_overlap_sum / n
@@ -180,30 +291,30 @@ def evaluate_strategy(
 
 
 def build_golden_set(assets, captions_per_asset: int = 1) -> list[GoldenCase]:
-    """Turn the dataset's own caption/image pairs into labelled queries.
+    """Turn *held-out* human captions into labelled queries.
 
-    Each image has several human captions. Any one of them is a valid
-    natural-language query whose correct answer is that image — which is
-    exactly a cross-modal retrieval task.
+    ``asset.caption`` is ``caption_0``: the exact string stored in the
+    ``caption`` payload field and indexed with BM25. Using it as a query lets
+    the lexical leg of ``hybrid`` match the indexed text verbatim, which
+    inflated hybrid R@1 from 0.733 to 0.867 in a direct comparison. Queries
+    therefore come only from ``alt_captions`` — captions the index has never
+    seen. Assets without alt captions are skipped rather than silently
+    falling back to the indexed caption.
+
+    ``captions_per_asset`` caps the number of held-out queries per asset
+    (Flickr8k supplies five captions: one indexed plus four held out).
     """
     golden: list[GoldenCase] = []
     for asset in assets:
-        golden.append(
-            GoldenCase(
-                query=asset.caption,
-                relevant_ids={asset.asset_id},
-                asset_ids=[asset.asset_id],
-            )
-        )
-        if captions_per_asset > 1 and getattr(asset, "alt_captions", None):
-            for alt in asset.alt_captions[: captions_per_asset - 1]:
-                golden.append(
-                    GoldenCase(
-                        query=alt,
-                        relevant_ids={asset.asset_id},
-                        asset_ids=[asset.asset_id],
-                    )
+        held_out = getattr(asset, "alt_captions", None) or []
+        for alt in held_out[:captions_per_asset]:
+            golden.append(
+                GoldenCase(
+                    query=alt,
+                    relevant_ids={asset.asset_id},
+                    asset_ids=[asset.asset_id],
                 )
+            )
     return golden
 
 
@@ -220,11 +331,20 @@ def split_golden(golden: list[GoldenCase], mode: str) -> list[GoldenCase]:
     # Assign each asset to a bucket first, then keep every query whose asset
     # lands in the requested bucket. Assigning per query instead would keep
     # only the first caption of each asset and drop the rest.
-    buckets: dict[str, str] = {}
-    for order, case in enumerate(golden, start=1):
+    #
+    # The parity must be taken over *assets*, not over queries: with an even
+    # number of captions per asset, every asset's first query falls on an odd
+    # query index, and an ``order % 2`` over queries puts the entire set in
+    # one half.
+    asset_order: list[str] = []
+    for case in golden:
         for aid in case.asset_ids:
-            if aid not in buckets:
-                buckets[aid] = "tune" if order % 2 == 0 else "holdout"
+            if aid not in asset_order:
+                asset_order.append(aid)
+    buckets = {
+        aid: ("tune" if index % 2 == 0 else "holdout")
+        for index, aid in enumerate(asset_order)
+    }
 
     keep: list[GoldenCase] = []
     for case in golden:

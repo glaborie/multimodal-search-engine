@@ -1,8 +1,13 @@
 """Tests for the golden-set construction and splitting.
 
-Splitting must happen at the *asset* level: an image's captions all describe
-the same picture, so a query-level split would leak the image into both
-halves and inflate the held-out numbers.
+Two invariants matter here:
+
+* Queries must be **held out** from the index. ``caption_0`` is stored in the
+  ``caption`` payload and BM25-indexed, so using it as a query lets the
+  lexical leg match the answer verbatim and inflates hybrid recall.
+* Splitting must happen at the *asset* level: an image's captions all
+  describe the same picture, so a query-level split would leak the image
+  into both halves and inflate the held-out numbers.
 """
 
 from __future__ import annotations
@@ -17,17 +22,37 @@ class FakeAsset:
         self.alt_captions = alts or []
 
 
-def test_one_query_per_asset_by_default():
-    assets = [FakeAsset("a", "cap a"), FakeAsset("b", "cap b")]
+def test_queries_come_from_alt_captions_not_the_indexed_caption():
+    assets = [
+        FakeAsset("a", "indexed a", ["held a1", "held a2"]),
+        FakeAsset("b", "indexed b", ["held b1"]),
+    ]
     golden = build_golden_set(assets)
     assert len(golden) == 2
-    assert {c.query for c in golden} == {"cap a", "cap b"}
+    assert {c.query for c in golden} == {"held a1", "held b1"}
+
+
+def test_indexed_caption_is_never_a_query():
+    assets = [FakeAsset("a", "indexed a", ["held a1", "held a2", "held a3"])]
+    golden = build_golden_set(assets, captions_per_asset=5)
+    assert "indexed a" not in {c.query for c in golden}
+
+
+def test_assets_without_alt_captions_are_skipped():
+    assets = [FakeAsset("a", "indexed a"), FakeAsset("b", "indexed b", ["held b"])]
+    golden = build_golden_set(assets)
+    assert [c.query for c in golden] == ["held b"]
+
+
+def test_captions_per_asset_caps_held_out_queries():
+    assets = [FakeAsset("a", "indexed", ["h1", "h2", "h3"])]
+    assert len(build_golden_set(assets, captions_per_asset=2)) == 2
 
 
 def test_alt_captions_add_queries_for_the_same_asset():
     assets = [FakeAsset("a", "first", ["second", "third"])]
     golden = build_golden_set(assets, captions_per_asset=5)
-    assert len(golden) == 3
+    assert len(golden) == 2
     # every query points at the same single relevant item
     assert all(c.relevant_ids == {"a"} for c in golden)
 
@@ -46,10 +71,23 @@ def test_split_is_by_asset_not_by_query():
     assert not (tune_assets & holdout_assets)
     # and together they must cover every asset
     assert tune_assets | holdout_assets == {f"a{i}" for i in range(4)}
+    # both halves must be non-empty: an even query count per asset used to
+    # push every asset into the same bucket
+    assert tune_assets and holdout_assets
+
+
+def test_split_gives_both_halves_with_four_captions_per_asset():
+    # Regression: an even number of queries per asset made every asset's
+    # first query land on an odd index, so the whole set went to one half.
+    assets = [FakeAsset(f"a{i}", f"cap {i}", ["h1", "h2", "h3", "h4"]) for i in range(4)]
+    golden = build_golden_set(assets, captions_per_asset=5)
+    tune = split_golden(golden, "tune")
+    holdout = split_golden(golden, "holdout")
+    assert len(tune) == 8 and len(holdout) == 8
 
 
 def test_split_all_returns_everything():
-    assets = [FakeAsset(f"a{i}", f"cap {i}") for i in range(6)]
+    assets = [FakeAsset(f"a{i}", f"cap {i}", [f"alt {i}"]) for i in range(6)]
     golden = build_golden_set(assets)
     assert split_golden(golden, "all") == golden
 
@@ -61,8 +99,8 @@ def test_split_keeps_every_caption_of_an_asset_together():
     tune = split_golden(golden, "tune")
     holdout = split_golden(golden, "holdout")
 
-    # all three captions of asset "a" land in the same bucket
-    assert len(tune) == 3 or len(holdout) == 3
+    # both held-out captions of asset "a" land in the same bucket
+    assert len(tune) == 2 or len(holdout) == 2
     assert len(tune) == 0 or len(holdout) == 0
 
 

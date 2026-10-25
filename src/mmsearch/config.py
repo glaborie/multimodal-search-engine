@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     # golden set. The Qdrant default of equal weights (0.5/0.5) measured
     # *worse* than dense alone on this corpus, because the BM25 leg fires on
     # common words and drags the semantic ranking down. See README.
-    rrf_weights: list[float] = Field(default_factory=lambda: [0.3, 0.7])
+    rrf_weights: list[float] = Field(default_factory=lambda: [0.1, 0.9])
     # --- Data ----------------------------------------------------------
     dataset: str = "jxie/flickr8k"
     dataset_split: str = "test"

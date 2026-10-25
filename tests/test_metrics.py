@@ -11,6 +11,7 @@ import pytest
 
 from mmsearch.evaluate import (
     GoldenCase,
+    bootstrap_ci,
     ndcg_at_k,
     recall_at_k,
     reciprocal_rank,
@@ -65,3 +66,23 @@ def test_ndcg_matches_hand_computation():
 def test_golden_case_defaults():
     case = GoldenCase(query="q", relevant_ids={"a"})
     assert case.asset_ids == []
+
+
+def test_bootstrap_ci_brackets_the_mean():
+    values = [1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+    lo, hi = bootstrap_ci({"m": values}, n_boot=200, seed=0)["m"]
+    mean = sum(values) / len(values)
+    assert lo <= mean <= hi
+    assert 0.0 <= lo <= hi <= 1.0
+
+
+def test_bootstrap_ci_is_deterministic():
+    values = [1.0, 0.0, 1.0, 0.0, 1.0]
+    assert bootstrap_ci({"m": values}, n_boot=100, seed=7) == bootstrap_ci(
+        {"m": values}, n_boot=100, seed=7
+    )
+
+
+def test_bootstrap_ci_empty_metric():
+    assert bootstrap_ci({}) == {}
+    assert bootstrap_ci({"m": []}) == {"m": (0.0, 0.0)}
