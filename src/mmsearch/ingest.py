@@ -122,6 +122,62 @@ def _safe_asset_id(raw: str) -> str:
     return raw.replace("/", "~").replace(" ", "_")
 
 
+def _parse_asset_id(asset_id: str) -> tuple[str, str, int, int]:
+    """Undo :func:`_safe_asset_id` and return (dataset, shard, row_group, row)."""
+    try:
+        coords, row_group, row = asset_id.rsplit(":", 2)
+        dataset, shard = coords.split(":", 1)
+        return (
+            dataset.replace("~", "/"),
+            shard.replace("~", "/"),
+            int(row_group),
+            int(row),
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"not an asset id ('dataset:shard:row_group:row'): {asset_id!r}"
+        ) from exc
+
+
+def load_asset(asset_id: str) -> Asset:
+    """Recover one asset (image and captions) from its id.
+
+    The index stores only the coordinates of an asset, never its bytes -
+    payloads would otherwise be a second copy of the dataset. Reading one
+    row group back out of the cached parquet shard is enough to display it.
+    """
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+    from PIL import Image
+
+    dataset, shard, row_group, row = _parse_asset_id(asset_id)
+    path = hf_hub_download(dataset, shard, repo_type="dataset")
+    table = pq.ParquetFile(path).read_row_group(row_group).to_pydict()
+
+    raw = table["image"][row]
+    image_bytes = raw["bytes"] if isinstance(raw, dict) else raw
+    image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+
+    captions = [
+        table[f"caption_{j}"][row]
+        for j in range(5)
+        if f"caption_{j}" in table and table[f"caption_{j}"][row]
+    ]
+    if not captions:
+        raise ValueError(f"asset {asset_id!r} has no captions")
+
+    return Asset(
+        asset_id=asset_id,
+        image=image,
+        caption=captions[0],
+        alt_captions=captions[1:],
+        width=image.width,
+        height=image.height,
+        source=dataset,
+        tags=["flickr"],
+    )
+
+
 def index_assets(
     client: QdrantClient,
     assets: list[Asset],

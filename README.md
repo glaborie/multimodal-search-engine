@@ -278,17 +278,16 @@ uvicorn mmsearch.api:app --host 0.0.0.0 --port 8110
 | `POST /search/image` | image query (base64) — same strategies, cross-modal |
 | `POST /search/similar` | image-to-image from an indexed asset |
 | `GET /assets/similar?asset_id=...` | image-to-image, GET form |
+| `GET /assets/{id}/image` | the source image behind a search hit |
+| `GET /ui` | browser search UI, results as an image grid |
 | `GET /schema` | collection layout |
 | `GET /health` | liveness + Qdrant version |
 
-**Why `similar` is not a path parameter.** Asset ids are built from the
-dataset and shard names, so they contain `/`
-(`jxie~flickr8k:data~test-00000...`). A path segment cannot hold a slash,
-and percent-encoding does not rescue it: the ASGI server decodes `%2F`
-*before* routing, so the route still fails to match with a 404. Asset ids are
-therefore URL-safe at ingest time (slashes become `~`), and the endpoint
-takes the id as a query parameter or in a POST body — the body form needs no
-escaping at all.
+**Why `similar` takes a query parameter.** Asset ids are made URL-safe at
+ingest time (slashes become `~`), so path segments work — see
+`GET /assets/{id}/image`. The `similar` GET form keeps `asset_id` in the
+query string for symmetry with the POST body form, which needs no escaping
+at all.
 
 ---
 

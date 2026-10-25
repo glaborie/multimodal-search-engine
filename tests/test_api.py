@@ -132,3 +132,36 @@ def test_search_image_accepts_base64(client):
 def test_search_image_rejects_garbage(client):
     r = client.post("/search/image", json={"image_base64": "not-an-image"})
     assert r.status_code == 400
+
+
+def test_asset_image_rejects_other_datasets(client):
+    """The route must not become a generic Hub file fetcher."""
+    r = client.get("/assets/other~dataset:data~train.parquet:0:0/image")
+    assert r.status_code == 404
+
+
+def test_asset_image_rejects_malformed_id(client):
+    r = client.get("/assets/not-an-asset-id/image")
+    assert r.status_code == 404
+
+
+def test_ui_renders_search_form(client):
+    r = client.get("/ui")
+    assert r.status_code == 200
+    assert "name='q'" in r.text
+    assert "name='strategy'" in r.text
+
+
+def test_ui_renders_results_as_grid(client):
+    r = client.get("/ui", params={"q": "dogs", "strategy": "dense", "limit": 5})
+    assert r.status_code == 200
+    assert "1 results" in r.text
+    assert "A black dog and a brown dog in snow ." in r.text
+    assert "/assets/" in r.text and "/image" in r.text
+
+
+def test_ui_escapes_the_query(client):
+    r = client.get("/ui", params={"q": "<script>alert(1)</script>"})
+    assert r.status_code == 200
+    assert "<script>alert(1)</script>" not in r.text
+    assert "&lt;script&gt;" in r.text
