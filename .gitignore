@@ -12,6 +12,9 @@ venv/
 .coverage
 htmlcov/
 
+# graphify: derived from the AST, rebuilt by the hook on every commit
+graphify-out/
+
 # Local data / models
 data/
 *.log
