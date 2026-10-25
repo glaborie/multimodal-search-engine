@@ -316,6 +316,61 @@ def _link_dataset(client, run_id: str, name: str) -> None:
     )
 
 
+def list_golden_datasets() -> list[dict[str, Any]]:
+    """List the experiment's managed datasets.
+
+    Returns an empty list when tracking is off or the server cannot be
+    reached, so a CLI listing never fails the command that asked for it.
+    """
+    if not enabled():
+        return []
+
+    try:
+        from mlflow.genai.datasets import search_datasets
+
+        out: list[dict[str, Any]] = []
+        for dataset in search_datasets(experiment_ids=_state["experiment_id"]):
+            out.append(
+                {
+                    "name": dataset.name,
+                    "dataset_id": dataset.dataset_id,
+                    "digest": dataset.digest,
+                    "records": len(dataset.to_df()),
+                }
+            )
+        return sorted(out, key=lambda d: d["name"])
+    except Exception as exc:  # noqa: BLE001 - tracking must not raise
+        log.warning("could not list golden datasets: %s", exc)
+        return []
+
+
+def dataset_records(name: str) -> list[dict[str, Any]] | None:
+    """Read one managed dataset's ``inputs``/``expectations`` records.
+
+    Returns None when the dataset does not exist or tracking is off. An empty
+    list means the dataset exists but has no records.
+    """
+    if not enabled():
+        return None
+
+    try:
+        from mlflow.genai.datasets import search_datasets
+
+        found = search_datasets(
+            experiment_ids=_state["experiment_id"], filter_string=f"name = '{name}'"
+        )
+        if not found:
+            return None
+        df = found[0].to_df()
+        if df.empty:
+            return []
+        columns = [c for c in ("inputs", "expectations") if c in df.columns]
+        return df[columns].to_dict("records")
+    except Exception as exc:  # noqa: BLE001 - tracking must not raise
+        log.warning("could not read golden dataset %r: %s", name, exc)
+        return None
+
+
 def log_artifact_text(run_id: str, name: str, text: str) -> None:
     """Attach a text artifact (e.g. the full metric table) to a run."""
     if not enabled() or not run_id:

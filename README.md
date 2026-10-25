@@ -235,6 +235,11 @@ held-out caption and `expectations.relevant_asset_ids` is the correct image.
 Re-running an evaluation merges into the existing dataset instead of creating
 a new one, so a seven-config weight sweep uploads the 600 records once.
 
+`make dataset-sync` materialises the tune and holdout datasets once, from the
+corpus. `make experiment` then sweeps weights and validates against the
+stored records — no Hugging Face download and no image decode, so the
+experiment is reproducible and starts in seconds.
+
 ```
 http://localhost:5001/#/experiments/1/datasets
 ```
@@ -360,6 +365,12 @@ make rerank            # late interaction
 make eval              # measure quality
 make tune              # sweep fusion weights on the tune split
 make validate          # score on the held-out split
+make dataset-sync      # build the tune/holdout golden datasets once
+make datasets          # list stored MLflow datasets
+make dataset-show      # print records (DATASET_NAME=... LIMIT=10)
+make eval-dataset      # score one stored dataset (DATASET_NAME=...)
+make tune-dataset      # sweep weights against the stored tune dataset
+make experiment        # tune-dataset + eval-dataset + dataset links
 make up / down / logs  # the Qdrant stack
 make fmt / lint        # ruff
 ```

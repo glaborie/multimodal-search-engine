@@ -137,3 +137,31 @@ def test_golden_records_never_contain_the_indexed_caption():
     records = golden_to_records(build_golden_set(assets, captions_per_asset=5))
     assert [r["inputs"]["query"] for r in records] == ["held a1", "held a2"]
     assert all(r["inputs"]["query"] != "indexed a" for r in records)
+
+
+def test_records_to_golden_round_trips():
+    from mmsearch.evaluate import golden_to_records, records_to_golden
+
+    golden = [
+        GoldenCase(query="a dog", relevant_ids={"a"}),
+        GoldenCase(query="a cat", relevant_ids={"b"}),
+    ]
+    loaded = records_to_golden(golden_to_records(golden))
+    assert [(c.query, c.relevant_ids) for c in loaded] == [
+        (c.query, c.relevant_ids) for c in golden
+    ]
+    # asset_ids are reconstructed from the expectations, so a loaded set can
+    # still be split by asset if someone asks for it.
+    assert all(c.asset_ids == sorted(c.relevant_ids) for c in loaded)
+
+
+def test_records_to_golden_skips_malformed_records():
+    from mmsearch.evaluate import records_to_golden
+
+    records = [
+        {"inputs": {"query": "good"}, "expectations": {"relevant_asset_ids": ["a"]}},
+        {"inputs": {}, "expectations": {"relevant_asset_ids": ["b"]}},
+        {"inputs": {"query": "no expectation"}, "expectations": {}},
+        {"expectations": {"relevant_asset_ids": ["c"]}},
+    ]
+    assert [c.query for c in records_to_golden(records)] == ["good"]

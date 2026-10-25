@@ -177,8 +177,9 @@ def bootstrap_ci(
     a 1-2 point gap between strategies is well inside it, and a weight sweep
     picks its maximum by exactly such gaps. Resampling queries with
     replacement turns that noise into an interval instead of an unstated
-    assumption. The seed is fixed so two runs of the same configuration
-    produce the same interval.
+    assumption. The seed is fixed so the resampling itself is reproducible;
+    the underlying per-query scores can still move slightly with ANN
+    tie-breaking.
     """
     n = len(next(iter(per_query.values()), []))
     if n == 0:
@@ -341,6 +342,51 @@ def golden_to_records(golden: list[GoldenCase]) -> list[dict]:
         }
         for case in golden
     ]
+
+
+def records_to_golden(records: list[dict[str, Any]]) -> list[GoldenCase]:
+    """Rebuild golden cases from MLflow evaluation-dataset records.
+
+    Malformed records are skipped rather than fatal: a dataset may have been
+    edited in the UI, and one bad row should not invalidate an evaluation.
+    """
+    golden: list[GoldenCase] = []
+    for record in records:
+        query = (record.get("inputs") or {}).get("query")
+        ids = (record.get("expectations") or {}).get("relevant_asset_ids") or []
+        if not query or not ids:
+            continue
+        golden.append(
+            GoldenCase(
+                query=query,
+                relevant_ids=set(ids),
+                asset_ids=sorted(ids),
+            )
+        )
+    return golden
+
+
+def load_golden_dataset(name: str) -> list[GoldenCase]:
+    """Load a golden set stored as an MLflow managed evaluation dataset.
+
+    Evaluating against a stored dataset decouples the experiment from the
+    corpus: no Hugging Face download, no image decode, and the same query set
+    is reused by every run that references it. ``dataset sync`` writes those
+    datasets from the corpus.
+    """
+    from mmsearch import mlflow_tracking
+
+    records = mlflow_tracking.dataset_records(name)
+    if records is None:
+        raise ValueError(
+            f"golden dataset {name!r} not found; run `mmsearch dataset sync`, "
+            "`mmsearch dataset list`, and make sure MLflow is reachable "
+            "(`--no-mlflow` disables dataset reads too)"
+        )
+    golden = records_to_golden(records)
+    if not golden:
+        raise ValueError(f"golden dataset {name!r} has no usable records")
+    return golden
 
 
 def split_golden(golden: list[GoldenCase], mode: str) -> list[GoldenCase]:

@@ -4,6 +4,8 @@
     mmsearch index --limit 2000          ingest and embed a dataset
     mmsearch search "a dog on a beach"   query the index
     mmsearch eval --limit 200            measure retrieval quality
+    mmsearch eval --dataset-name NAME    evaluate a stored golden dataset
+    mmsearch dataset list|show|sync      manage the stored golden datasets
     mmsearch describe                    show collection schemas
     mmsearch show <asset-id>             save the image behind a search hit
 """
@@ -23,6 +25,7 @@ from mmsearch.evaluate import (
     build_golden_set,
     evaluate_strategy,
     golden_to_records,
+    load_golden_dataset,
     log_to_mlflow,
     split_golden,
 )
@@ -145,27 +148,44 @@ def cmd_eval(args) -> int:
     engine = _engine(with_colbert=False)
     s = get_settings()
 
-    assets = list(load_assets(s.dataset, s.dataset_split, args.limit))
-    golden = split_golden(build_golden_set(assets, captions_per_asset=args.captions), args.split)
-    print(
-        f"golden set: {len(golden)} queries over {len(assets)} assets "
-        f"(up to {args.captions} held-out captions each, split={args.split})\n"
-    )
-
-    # Record the golden set as an MLflow managed dataset so the Datasets tab
-    # shows the queries each run was measured on, not just aggregate metrics.
-    dataset_name = None
-    if not args.no_mlflow:
-        candidate = f"{s.dataset.split('/')[-1]}-golden-{args.split}"
-        dataset = mlflow_tracking.ensure_golden_dataset(
-            candidate, golden_to_records(golden)
+    if args.dataset_name:
+        # Dataset-backed experiment: the stored dataset *is* the golden set.
+        # Nothing is downloaded or decoded, and every run that names it is
+        # measured on the same queries.
+        golden = load_golden_dataset(args.dataset_name)
+        split = args.dataset_name.rsplit("-", 1)[-1]
+        if split not in {"tune", "holdout", "all"}:
+            split = "all"
+        dataset_name = args.dataset_name
+        print(
+            f"golden set: {len(golden)} queries from dataset "
+            f"{args.dataset_name!r} (split={split})\n"
         )
-        if dataset:
-            dataset_name = dataset["name"]
-            print(
-                f"golden dataset: {dataset['name']} "
-                f"({dataset['records']} records, id {dataset['dataset_id']})\n"
+    else:
+        assets = list(load_assets(s.dataset, s.dataset_split, args.limit))
+        golden = split_golden(
+            build_golden_set(assets, captions_per_asset=args.captions), args.split
+        )
+        split = args.split
+        print(
+            f"golden set: {len(golden)} queries over {len(assets)} assets "
+            f"(up to {args.captions} held-out captions each, split={split})\n"
+        )
+
+        # Record the golden set as an MLflow managed dataset so the Datasets
+        # tab shows the queries each run was measured on, not just metrics.
+        dataset_name = None
+        if not args.no_mlflow:
+            candidate = f"{s.dataset.split('/')[-1]}-golden-{split}"
+            dataset = mlflow_tracking.ensure_golden_dataset(
+                candidate, golden_to_records(golden)
             )
+            if dataset:
+                dataset_name = dataset["name"]
+                print(
+                    f"golden dataset: {dataset['name']} "
+                    f"({dataset['records']} records, id {dataset['dataset_id']})\n"
+                )
 
     strategies = args.strategies or ["dense", "hybrid"]
     results = []
@@ -197,14 +217,14 @@ def cmd_eval(args) -> int:
                         "weights_dense": args.weights[1] if args.weights else None,
                         "using": args.using,
                         "limit": args.limit,
-                        "split": args.split,
+                        "split": split,
                         "dataset": s.dataset,
                         "dataset_split": s.dataset_split,
                         "model": s.siglip_model,
                         "collection": s.dense_collection,
-                        "captions_per_asset": args.captions,
+                        "captions_per_asset": None if args.dataset_name else args.captions,
                     },
-                    tags={"golden_split": args.split},
+                    tags={"golden_split": split},
                     dataset=dataset_name,
                 )
                 if run_id:
@@ -214,6 +234,61 @@ def cmd_eval(args) -> int:
         best = max(results, key=lambda r: r.mrr_at_10)
         print(f"\nbest by MRR@10: {best.strategy}")
     return 0
+
+
+def cmd_dataset_list(args) -> int:
+    datasets = mlflow_tracking.list_golden_datasets()
+    if not datasets:
+        print("no golden datasets found (is MLflow reachable?)")
+        return 0
+    print(f"{'NAME':<30} {'RECORDS':>7}  {'DIGEST':<10}  ID")
+    for dataset in datasets:
+        print(
+            f"{dataset['name']:<30} {dataset['records']:>7}  "
+            f"{dataset['digest']:<10}  {dataset['dataset_id']}"
+        )
+    return 0
+
+
+def cmd_dataset_show(args) -> int:
+    records = mlflow_tracking.dataset_records(args.name)
+    if records is None:
+        print(f"dataset {args.name!r} not found", file=sys.stderr)
+        return 1
+    for i, record in enumerate(records[: args.limit], start=1):
+        print(f"{i:>3}. {record.get('inputs', {}).get('query', '')}")
+        print(f"     expectations: {record.get('expectations', {})}")
+    print(f"\n{len(records)} records in {args.name!r}")
+    return 0
+
+
+def cmd_dataset_sync(args) -> int:
+    """Materialise the golden sets as MLflow datasets, from the corpus.
+
+    This is the only dataset command that touches Hugging Face: it builds the
+    held-out queries once and writes the tune/hold-out halves, so later
+    experiments can run without downloading or decoding images.
+    """
+    s = get_settings()
+    assets = list(load_assets(s.dataset, s.dataset_split, args.limit))
+    golden = build_golden_set(assets, captions_per_asset=args.captions)
+    base = s.dataset.split("/")[-1]
+
+    written = 0
+    for split in ("tune", "holdout"):
+        subset = split_golden(golden, split)
+        info = mlflow_tracking.ensure_golden_dataset(
+            f"{base}-golden-{split}", golden_to_records(subset)
+        )
+        if info:
+            written += 1
+            print(
+                f"{info['name']:<30} {info['records']:>7} records  "
+                f"id {info['dataset_id']}"
+            )
+        else:
+            print(f"{base}-golden-{split}: not recorded (MLflow disabled or unreachable)")
+    return 0 if written else 1
 
 
 def cmd_show(args) -> int:
@@ -289,6 +364,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("eval", help="measure retrieval quality")
     p.add_argument("--limit", type=int, default=200)
     p.add_argument(
+        "--dataset-name",
+        default=None,
+        help="evaluate a golden set stored in MLflow instead of rebuilding it "
+        "from the corpus (see `mmsearch dataset list`); ignores --limit, "
+        "--captions and --split, which the dataset already fixes",
+    )
+    p.add_argument(
         "--captions",
         type=int,
         default=5,
@@ -324,6 +406,20 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_eval)
 
     sub.add_parser("describe", help="show collection schemas").set_defaults(func=cmd_describe)
+
+    p = sub.add_parser("dataset", help="manage MLflow golden datasets")
+    ds = p.add_subparsers(dest="dataset_command", required=True)
+    ds.add_parser("list", help="list stored golden datasets").set_defaults(
+        func=cmd_dataset_list
+    )
+    q = ds.add_parser("show", help="print records from a stored dataset")
+    q.add_argument("name", help="dataset name, e.g. flickr8k-golden-holdout")
+    q.add_argument("--limit", type=int, default=10)
+    q.set_defaults(func=cmd_dataset_show)
+    q = ds.add_parser("sync", help="build the tune/holdout datasets from the corpus")
+    q.add_argument("--limit", type=int, default=300)
+    q.add_argument("--captions", type=int, default=5)
+    q.set_defaults(func=cmd_dataset_sync)
 
     p = sub.add_parser("show", help="save the image behind an asset id")
     p.add_argument("asset_id", help="an asset id from a search hit")

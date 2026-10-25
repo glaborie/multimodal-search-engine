@@ -27,6 +27,7 @@ LIMIT         ?= 1000
 CAPTIONS      ?= 5
 QUERY         ?= two brown dogs playing in the snow
 STRATEGY      ?= hybrid
+STRATEGIES    ?= dense hybrid
 FUSION        ?= rrf
 # Host 8100 is already bound by the unrelated `api-api-1` stack on this
 # machine, and 6340 by this project's own Qdrant. 8110 is free.
@@ -40,7 +41,7 @@ help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 	@echo ""
-	@echo "Common overrides: LIMIT=500 CAPTIONS=5 QUERY=\"...\" STRATEGY=dense"
+	@echo "Common overrides: LIMIT=500 CAPTIONS=5 QUERY=\"...\" STRATEGY=dense DATASET_NAME=flickr8k-golden-holdout"
 
 # --- environment --------------------------------------------------------
 .PHONY: venv
@@ -100,7 +101,7 @@ search: ## Query the index (QUERY="..." STRATEGY=hybrid)
 .PHONY: eval
 eval: ## Measure retrieval quality (LIMIT=300 CAPTIONS=5)
 	$(PY) -m mmsearch.cli eval --limit $(LIMIT) --captions $(CAPTIONS) \
-		--strategies dense hybrid --check-ann
+		--strategies $(STRATEGIES) --check-ann
 
 .PHONY: tune
 tune: ## Sweep fusion weights on the tune half of the golden set
@@ -129,6 +130,48 @@ similar: ## Image-to-image search from a seeded asset (ASSET_ID=...)
 .PHONY: rerank
 rerank: ## Two-stage late-interaction search (QUERY="...")
 	$(PY) -m mmsearch.cli search "$(QUERY)" --strategy rerank --limit 10
+
+# --- datasets (MLflow-managed golden sets) -----------------------------
+# `dataset-sync` materialises the held-out golden sets once; every target
+# below then experiments against the stored records, without touching the
+# corpus (no HF download, no image decode).
+DATASET_NAME  ?= flickr8k-golden-holdout
+GOLDEN_TUNE   ?= flickr8k-golden-tune
+
+.PHONY: datasets
+datasets: ## List stored MLflow golden datasets
+	$(PY) -m mmsearch.cli dataset list
+
+.PHONY: dataset-show
+dataset-show: ## Print records from a dataset (DATASET_NAME=... LIMIT=10)
+	$(PY) -m mmsearch.cli dataset show $(DATASET_NAME) --limit $(LIMIT)
+
+.PHONY: dataset-sync
+dataset-sync: ## Build the tune/holdout golden datasets from the corpus
+	$(PY) -m mmsearch.cli dataset sync --limit $(LIMIT) --captions $(CAPTIONS)
+
+.PHONY: eval-dataset
+eval-dataset: ## Experiment against one stored dataset (DATASET_NAME=...)
+	$(PY) -m mmsearch.cli eval --dataset-name $(DATASET_NAME) \
+		--strategies $(STRATEGIES) --check-ann
+
+.PHONY: tune-dataset
+tune-dataset: ## Sweep RRF weights against the stored tune dataset
+	@echo "sweeping RRF weights (lexical, dense) against $(GOLDEN_TUNE)..."
+	@for w in "0.1 0.9" "0.2 0.8" "0.3 0.7" "0.4 0.6" "0.5 0.5" "0.7 0.3" "0.9 0.1"; do \
+		printf "weights %-9s " "$$w"; \
+		$(PY) -m mmsearch.cli eval --dataset-name $(GOLDEN_TUNE) \
+			--strategies hybrid --fusion rrf_weighted --weights $$w 2>/dev/null \
+			| grep -E "^hybrid" ; \
+	done
+
+.PHONY: experiment
+experiment: ## Run the dataset-based experiment: tune sweep + holdout check
+	@$(MAKE) --no-print-directory tune-dataset
+	@$(MAKE) --no-print-directory eval-dataset DATASET_NAME=$(DATASET_NAME)
+	@echo ""
+	@echo "datasets: http://localhost:5001/#/experiments/1/datasets"
+	@$(MAKE) --no-print-directory datasets
 
 # --- API ----------------------------------------------------------------
 .PHONY: api
