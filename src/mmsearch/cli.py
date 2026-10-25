@@ -1,10 +1,11 @@
 """Command-line interface.
 
-mmsearch setup                       create collections
-mmsearch index --limit 2000          ingest and embed a dataset
-mmsearch search "a dog on a beach"   query the index
-mmsearch eval --limit 200            measure retrieval quality
-mmsearch describe                    show collection schemas
+    mmsearch setup                       create collections
+    mmsearch index --limit 2000          ingest and embed a dataset
+    mmsearch search "a dog on a beach"   query the index
+    mmsearch eval --limit 200            measure retrieval quality
+    mmsearch describe                    show collection schemas
+    mmsearch show <asset-id>             save the image behind a search hit
 """
 
 from __future__ import annotations
@@ -13,10 +14,13 @@ import argparse
 import json
 import logging
 import sys
+import tempfile
+from pathlib import Path
 
+from mmsearch import mlflow_tracking
 from mmsearch.config import get_settings
-from mmsearch.evaluate import build_golden_set, evaluate_strategy, split_golden
-from mmsearch.ingest import index_assets, load_assets
+from mmsearch.evaluate import build_golden_set, evaluate_strategy, log_to_mlflow, split_golden
+from mmsearch.ingest import index_assets, load_asset, load_assets
 from mmsearch.schema import (
     describe,
     ensure_dense_collection,
@@ -139,30 +143,79 @@ def cmd_eval(args) -> int:
     golden = split_golden(build_golden_set(assets, captions_per_asset=args.captions), args.split)
     print(
         f"golden set: {len(golden)} queries over {len(assets)} assets "
-        f"(up to {args.captions} captions each, split={args.split})\n"
+        f"(up to {args.captions} held-out captions each, split={args.split})\n"
     )
 
     strategies = args.strategies or ["dense", "hybrid"]
     results = []
-    for strategy in strategies:
-        res = evaluate_strategy(
-            engine,
-            golden,
-            strategy=strategy,
-            ks=s.eval_k,
-            fusion=args.fusion,
-            using=args.using,
-            limit=args.limit,
-            check_ann=args.check_ann,
-            weights=args.weights,
-        )
-        print(res.summary())
-        results.append(res)
+    # Bulk evaluation logs one run per strategy; tracing each of its
+    # thousands of queries would bury the Traces tab.
+    with mlflow_tracking.tracing_disabled():
+        for strategy in strategies:
+            res = evaluate_strategy(
+                engine,
+                golden,
+                strategy=strategy,
+                ks=s.eval_k,
+                fusion=args.fusion,
+                using=args.using,
+                limit=args.limit,
+                check_ann=args.check_ann,
+                weights=args.weights,
+            )
+            print(res.summary())
+            results.append(res)
+
+            if not args.no_mlflow:
+                run_id = log_to_mlflow(
+                    res,
+                    params={
+                        "fusion": args.fusion,
+                        "rrf_k": s.rrf_k,
+                        "weights_lexical": args.weights[0] if args.weights else None,
+                        "weights_dense": args.weights[1] if args.weights else None,
+                        "using": args.using,
+                        "limit": args.limit,
+                        "split": args.split,
+                        "dataset": s.dataset,
+                        "dataset_split": s.dataset_split,
+                        "model": s.siglip_model,
+                        "collection": s.dense_collection,
+                        "captions_per_asset": args.captions,
+                    },
+                    tags={"golden_split": args.split},
+                )
+                if run_id:
+                    print(f"      -> mlflow run {run_id}")
 
     if len(results) > 1:
         best = max(results, key=lambda r: r.mrr_at_10)
         print(f"\nbest by MRR@10: {best.strategy}")
     return 0
+
+
+def cmd_show(args) -> int:
+    asset = load_asset(args.asset_id)
+
+    if args.out:
+        out = Path(args.out)
+    else:
+        out = Path(tempfile.gettempdir()) / f"mmsearch-{_safe_filename(asset.asset_id)}.jpg"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    asset.image.save(out, "JPEG", quality=90)
+
+    print(f"{asset.asset_id}")
+    print(f"  caption: {asset.caption}")
+    for alt in asset.alt_captions:
+        print(f"  alt:     {alt}")
+    print(f"  size:    {asset.width}x{asset.height}")
+    print(f"  image:   {out}")
+    return 0
+
+
+def _safe_filename(asset_id: str) -> str:
+    """The id, reduced to something safe for a filesystem name."""
+    return "".join(c if c.isalnum() or c in "-_." else "-" for c in asset_id)[:120]
 
 
 def cmd_describe(args) -> int:
@@ -177,6 +230,11 @@ def cmd_describe(args) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mmsearch", description=__doc__)
     parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument(
+        "--no-mlflow",
+        action="store_true",
+        help="do not log evaluation runs to MLflow",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("setup", help="create collections").set_defaults(func=cmd_setup)
@@ -193,9 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="seed asset for the `similar` (image-to-image) strategy",
     )
-    p.add_argument(
-        "--strategy", default="hybrid", choices=["dense", "hybrid", "rerank", "similar", "diverse"]
-    )
+    p.add_argument("--strategy", default="hybrid", choices=["dense", "hybrid", "rerank", "similar", "diverse"])
     p.add_argument(
         "--fusion",
         default="rrf_weighted",
@@ -214,7 +270,8 @@ def main(argv: list[str] | None = None) -> int:
         "--captions",
         type=int,
         default=5,
-        help="golden queries per asset (the dataset has 5 captions each)",
+        help="held-out golden queries per asset; the indexed caption is never "
+        "used (Flickr8k supplies 4 held-out captions per image)",
     )
     p.add_argument("--strategies", nargs="*", default=None)
     p.add_argument(
@@ -239,12 +296,30 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--using", default="siglip")
     p.add_argument("--check-ann", action="store_true")
+    # SUPPRESS so that omitting the flag here does not overwrite the
+    # top-level --no-mlflow value with the subparser's default.
+    p.add_argument("--no-mlflow", action="store_true", default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_eval)
 
     sub.add_parser("describe", help="show collection schemas").set_defaults(func=cmd_describe)
 
+    p = sub.add_parser("show", help="save the image behind an asset id")
+    p.add_argument("asset_id", help="an asset id from a search hit")
+    p.add_argument("--out", default=None, help="path to write the JPEG to")
+    p.set_defaults(func=cmd_show)
+
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
+
+    # Configure tracking before any command runs. `configure` never raises:
+    # if the tracking server is missing, commands still work.
+    if not getattr(args, "no_mlflow", False):
+        settings = get_settings()
+        mlflow_tracking.configure(
+            tracking_uri=settings.mlflow_tracking_uri,
+            experiment=settings.mlflow_experiment,
+            enabled=settings.mlflow_enabled,
+        )
     return args.func(args)
 
 

@@ -12,3 +12,6 @@ transformers>=4.57
 torch>=2.11
 torchvision>=0.26
 fastembed>=0.9
+# Pinned to the server image in compose.yml: the client and the tracking
+# server must agree on the DB schema revision.
+mlflow>=3.17,<3.18

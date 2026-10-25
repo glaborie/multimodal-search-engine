@@ -96,7 +96,9 @@ def _build_filter(req: SearchRequest) -> models.Filter | None:
             )
         )
     if req.source:
-        must.append(models.FieldCondition(key="source", match=models.MatchValue(value=req.source)))
+        must.append(
+            models.FieldCondition(key="source", match=models.MatchValue(value=req.source))
+        )
 
     if not must:
         return None
@@ -169,6 +171,19 @@ class SearchEngine:
 
     # -- strategies ---------------------------------------------------
     def search(self, req: SearchRequest) -> SearchResponse:
+        """Run one search.
+
+        Wrapped in an MLflow trace when tracking is enabled, so each request
+        appears in the Traces tab with its strategy and latency. Tracing
+        never changes the result and never fails the search.
+        """
+        from mmsearch import mlflow_tracking
+
+        if not mlflow_tracking.tracing_enabled():
+            return self._search(req)
+        return mlflow_tracking.trace_call(self._search, req)
+
+    def _search(self, req: SearchRequest) -> SearchResponse:
         started = time.perf_counter()
         notes: list[str] = []
 
@@ -191,9 +206,7 @@ class SearchEngine:
             # 1.20.
             prefetch = [
                 models.Prefetch(
-                    query=models.TextQuery(text=req.text)
-                    if req.text
-                    else models.TextQuery(text=""),
+                    query=models.TextQuery(text=req.text) if req.text else models.TextQuery(text=""),
                     using="caption",
                     limit=req.candidate_limit,
                     filter=query_filter,
@@ -227,7 +240,9 @@ class SearchEngine:
         if req.strategy == "diverse":
             raw = self.client.query_points(
                 collection_name=self.dense_collection,
-                query=models.NearestQuery(nearest=vector, mmr=models.Mmr(diversity=req.diversity)),
+                query=models.NearestQuery(
+                    nearest=vector, mmr=models.Mmr(diversity=req.diversity)
+                ),
                 using=req.using,
                 limit=req.limit,
                 query_filter=query_filter,
@@ -287,7 +302,9 @@ class SearchEngine:
         # result count comes from the outer query's limit.
         raw = self.client.query_points(
             collection_name=self.dense_collection,
-            query=models.RecommendQuery(recommend=models.RecommendInput(positive=[point.id])),
+            query=models.RecommendQuery(
+                recommend=models.RecommendInput(positive=[point.id])
+            ),
             using=req.using,
             limit=req.limit + 1,  # over-fetch: the seed comes back too
             query_filter=_build_filter(req),
@@ -303,7 +320,9 @@ class SearchEngine:
             notes=["recommendation API seeded from an indexed asset"],
         )
 
-    def _rerank(self, req: SearchRequest, started: float, notes: list[str]) -> SearchResponse:
+    def _rerank(
+        self, req: SearchRequest, started: float, notes: list[str]
+    ) -> SearchResponse:
         """Two-stage retrieval: dense/hybrid recall, then late interaction.
 
         Stage 1 produces a candidate pool; stage 2 rescores those candidates

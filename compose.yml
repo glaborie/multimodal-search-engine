@@ -1,11 +1,13 @@
-# The full local stack: Qdrant + the API.
+# The full local stack: Qdrant + the API + MLflow (Postgres backend, S3 artifacts).
 #
-#   docker compose up -d
-#   curl -X POST localhost:8100/search/text \
-#        -H 'Content-Type: application/json' \
-#        -d '{"query":"two brown dogs playing in the snow","strategy":"hybrid"}'
+#   docker compose up -d          # everything
+#   docker compose up -d mlflow   # just the observability stack
 #
 # Every service is local; there is no cloud account involved anywhere.
+#
+# Host ports are chosen to avoid everything else already running on this
+# machine: 5000 (rag-llmops MLflow), 5433 (rag-llmops Postgres), 6333/6335
+# (other Qdrants), 8100 (api-api-1), 9000/9001 (free, used by RustFS here).
 
 name: mmsearch
 
@@ -23,7 +25,11 @@ services:
     environment:
       QDRANT__SERVICE__API_KEY: ${MM_QDRANT_API_KEY:-}
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && echo -e \"GET /readyz HTTP/1.1\\r\\nhost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && cat <&3' | grep -q 'healthz check passed'"]
+      # The Qdrant image has no curl or wget, so the probe speaks HTTP over
+      # /dev/tcp. The response body of /readyz is "all shards are ready" -
+      # grepping for a healthz phrase (as an earlier version did) failed on
+      # every single check while the container was perfectly healthy.
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.0\\r\\n\\r\\n\" >&3 && cat <&3' | grep -q 'all shards are ready'"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -47,6 +53,15 @@ services:
       # CPU-only by default; set to "cuda" and add a GPU runtime to the
       # service to use the accelerator.
       MM_DEVICE: ${MM_DEVICE:-cpu}
+      # Trace searches into the local MLflow server. Inside the compose
+      # network the service is reachable as `mlflow`; from the host it is
+      # http://localhost:5001. The API degrades to no-op tracing if MLflow
+      # is unreachable - it never blocks a search.
+      MM_MLFLOW_ENABLED: ${MM_MLFLOW_ENABLED:-true}
+      MM_MLFLOW_TRACKING_URI: http://mlflow:5000
+      MM_MLFLOW_EXPERIMENT: ${MM_MLFLOW_EXPERIMENT:-multimodal-search}
+      MLFLOW_HTTP_REQUEST_TIMEOUT: "5"
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: "1"
     volumes:
       - hf-cache:/hf-cache
     depends_on:
@@ -54,6 +69,129 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # --- MLflow stack ----------------------------------------------------
+  # Service names are `postgres` / `storage` to match the upstream MLflow
+  # compose exactly: RustFS advertises RUSTFS_SERVER_DOMAINS, and the S3
+  # endpoint URL has to match that hostname or bucket access fails.
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: mmsearch_mlflow_db
+    environment:
+      POSTGRES_USER: ${MLFLOW_POSTGRES_USER:-mlflow}
+      POSTGRES_PASSWORD: ${MLFLOW_POSTGRES_PASSWORD:-mlflow}
+      POSTGRES_DB: ${MLFLOW_POSTGRES_DB:-mlflow}
+    ports:
+      - "${MLFLOW_PG_PORT:-5434}:5432"
+    volumes:
+      - mlflow-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${MLFLOW_POSTGRES_USER:-mlflow} -d ${MLFLOW_POSTGRES_DB:-mlflow}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  storage:
+    image: rustfs/rustfs:1.0.0-alpha.83
+    container_name: mmsearch_mlflow_storage
+    environment:
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_SERVER_DOMAINS: storage:9000
+      RUSTFS_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      RUSTFS_ACCESS_KEY: ${AWS_ACCESS_KEY_ID:-s3admin}
+      RUSTFS_SECRET_KEY: ${AWS_SECRET_ACCESS_KEY:-s3admin}
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "${MM_S3_PORT:-9000}:9000"
+      - "${MM_S3_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - mlflow-storage-data:/data
+    healthcheck:
+      # RustFS takes a while to initialise its data directory and comes up
+      # before /health answers, so the window has to be generous - a tight
+      # one made compose abandon the dependency wait while the container
+      # was actually fine.
+      test: ["CMD-SHELL", 'curl -s -m 5 http://127.0.0.1:9000/health | grep -q "\"status\":\"ok\""']
+      interval: 5s
+      timeout: 8s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+
+  create-bucket:
+    image: amazon/aws-cli:2.33.25
+    container_name: mmsearch_mlflow_bucket
+    depends_on:
+      storage:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        set -e;
+        echo 'Waiting for the S3 gateway to become ready...';
+        if aws --endpoint-url=${MLFLOW_S3_ENDPOINT_URL:-http://storage:9000} s3api head-bucket --bucket ${S3_BUCKET:-mlflow} 2>/dev/null; then
+          echo 'Bucket ${S3_BUCKET:-mlflow} already exists. Skipping creation.';
+        else
+          echo 'Creating bucket ${S3_BUCKET:-mlflow}...';
+          aws --endpoint-url=${MLFLOW_S3_ENDPOINT_URL:-http://storage:9000} s3api create-bucket --bucket ${S3_BUCKET:-mlflow} --region ${AWS_DEFAULT_REGION:-us-east-1};
+        fi
+      "
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-s3admin}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-s3admin}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      AWS_S3_ADDRESSING_STYLE: path
+      MLFLOW_S3_ENDPOINT_URL: ${MLFLOW_S3_ENDPOINT_URL:-http://storage:9000}
+      S3_BUCKET: ${S3_BUCKET:-mlflow}
+    restart: "no"
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:${MLFLOW_VERSION:-v3.17.2}
+    container_name: mmsearch_mlflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage:
+        condition: service_healthy
+      create-bucket:
+        condition: service_completed_successfully
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql://${MLFLOW_POSTGRES_USER:-mlflow}:${MLFLOW_POSTGRES_PASSWORD:-mlflow}@postgres:5432/${MLFLOW_POSTGRES_DB:-mlflow}
+      MLFLOW_ARTIFACTS_DESTINATION: s3://${S3_BUCKET:-mlflow}
+      MLFLOW_S3_ENDPOINT_URL: ${MLFLOW_S3_ENDPOINT_URL:-http://storage:9000}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-s3admin}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-s3admin}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
+      MLFLOW_S3_IGNORE_TLS: "true"
+      # Defaults allow only localhost/private IPs, so calls from the api
+      # container (Host: mlflow:5000) are rejected with HTTP 403
+      # "possible DNS rebinding attack". Keep the defaults and add the
+      # compose service name.
+      MLFLOW_SERVER_ALLOWED_HOSTS: "localhost,localhost:*,127.0.0.1,127.0.0.1:*,[::1],0.0.0.0,mlflow,mlflow:*,192.168.*,10.*"
+      MLFLOW_HOST: 0.0.0.0
+      MLFLOW_PORT: "5000"
+    command: >
+      /bin/bash -c "
+        pip install --no-cache-dir 'psycopg[binary]' psycopg2-binary boto3 &&
+        mlflow server
+          --backend-store-uri "${MLFLOW_BACKEND_STORE_URI:-postgresql://mlflow:mlflow@postgres:5432/mlflow}"
+          --artifacts-destination "${MLFLOW_ARTIFACTS_DESTINATION:-s3://mlflow}"
+          --serve-artifacts
+          --host 0.0.0.0
+          --port 5000
+      "
+    ports:
+      - "${MM_MLFLOW_PORT:-5001}:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    restart: unless-stopped
+
 volumes:
   qdrant-storage:
   hf-cache:
+  mlflow-pgdata:
+  mlflow-storage-data:

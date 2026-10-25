@@ -21,6 +21,8 @@ dependencies = [
     "transformers>=4.57",
     "torch>=2.11",
     "torchvision>=0.26",
+    # Must match the MLflow server image pinned in compose.yml.
+    "mlflow>=3.17,<3.18",
 ]
 
 [project.optional-dependencies]

@@ -72,6 +72,18 @@ class Settings(BaseSettings):
     # --- Evaluation ---------------------------------------------------
     eval_k: list[int] = Field(default_factory=lambda: [1, 5, 10])
 
+    # --- MLflow tracking ----------------------------------------------
+    # Tracking is observability, not a dependency: if the server is
+    # unreachable, searches still work (they are simply not traced).
+    mlflow_enabled: bool = True
+    # From the host this is http://localhost:5001; inside the compose
+    # network the service is reachable as http://mlflow:5000.
+    mlflow_tracking_uri: str = "http://localhost:5001"
+    mlflow_experiment: str = "multimodal-search"
+    # Trace individual search requests. Off by default for bulk evaluation
+    # runs, where one trace per query would drown the Traces tab.
+    mlflow_trace_searches: bool = True
+
     @property
     def torch_dtype(self):
         import torch

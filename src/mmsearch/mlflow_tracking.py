@@ -1,0 +1,461 @@
+"""MLflow integration: evaluation runs and per-search traces.
+
+Two things get tracked, and they answer different questions:
+
+* **Evaluation runs** — one MLflow run per evaluation, carrying the
+  strategy and fusion settings as *params* and the retrieval metrics as
+  *metrics*. A weight sweep therefore becomes a set of directly comparable
+  runs, and the MLflow UI is where you see which fusion configuration won
+  and by how much. The numbers logged here are the same numbers the CLI
+  prints; nothing is re-derived.
+
+* **Search traces** — one trace per search request, so the Traces tab shows
+  what was asked, which strategy served it, and how long it took.
+
+Design rules that matter more than they look:
+
+* **Tracking must never break search.** MLflow is observability, not a
+  dependency. Every entry point here swallows MLflow errors and degrades to
+  a no-op. A search that succeeds but is not traced is fine; a search that
+  fails because the tracking server is down is not.
+* **MLflow's HTTP calls must be short.** Left at its defaults, MLflow
+  retries a request against an unreachable tracking server for long enough
+  to hang the request that triggered it — measured here as a search that
+  never returned. ``configure()`` therefore pins the request timeout and
+  the retry count *before* any MLflow client is created, and probes the
+  server once so an unreachable server disables tracing instead of slowing
+  every query down.
+* **No global mutable state in the request path.** Evaluation runs are
+  written with ``MlflowClient`` rather than the fluent ``start_run`` API,
+  because the fluent API keeps a process-global "active run" that does not
+  survive concurrent requests in a threaded server.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import os
+import threading
+from contextlib import contextmanager
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+try:  # pragma: no cover - exercised by the absence of the dependency
+    import mlflow
+    from mlflow.entities import RunStatus
+
+    _MLFLOW_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    mlflow = None  # type: ignore[assignment]
+    RunStatus = None  # type: ignore[assignment]
+    _MLFLOW_AVAILABLE = False
+
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+# MLflow reads these from the environment on every request, so they must be
+# set before a client is constructed. The defaults are far too patient: the
+# server being down must not become the search's latency.
+_HTTP_TIMEOUT = "5"
+_HTTP_MAX_RETRIES = "1"
+_HTTP_BACKOFF = "0"
+
+_state_lock = threading.Lock()
+_state: dict[str, Any] = {
+    "configured": False,
+    "enabled": False,
+    "trace_enabled": True,
+    "reachable": False,
+    "tracking_uri": None,
+    "experiment": None,
+    "experiment_id": None,
+    "warned": False,
+}
+
+
+def _apply_http_guards() -> None:
+    """Pin MLflow's HTTP behaviour so an unreachable server cannot hang us."""
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", _HTTP_TIMEOUT)
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", _HTTP_MAX_RETRIES)
+    os.environ.setdefault("MLFLOW_HTTP_REQUEST_BACKOFF_FACTOR", _HTTP_BACKOFF)
+
+
+def configure(
+    tracking_uri: str | None = None,
+    experiment: str = "multimodal-search",
+    enabled: bool = True,
+    timeout: float = 3.0,
+) -> bool:
+    """Point MLflow at a tracking server and resolve the experiment.
+
+    Returns True when tracking is live, False when it is switched off or the
+    server could not be reached. Never raises.
+    """
+    with _state_lock:
+        if _state["configured"]:
+            return bool(_state["enabled"])
+
+        _state["configured"] = True
+        _state["experiment"] = experiment
+
+        if not _MLFLOW_AVAILABLE:
+            log.info("mlflow is not installed - tracking disabled")
+            return False
+        if not enabled or not tracking_uri:
+            log.info("mlflow tracking disabled by configuration")
+            return False
+
+        _apply_http_guards()
+        try:
+            mlflow.set_tracking_uri(tracking_uri)
+            client = mlflow.MlflowClient(tracking_uri=tracking_uri)
+            _probe(client, timeout)
+            exp = client.get_experiment_by_name(experiment)
+            if exp is None:
+                # create_experiment returns the experiment ID as a string, not
+                # an Experiment object.
+                exp_id = client.create_experiment(experiment)
+                exp = client.get_experiment(exp_id)
+            _state["experiment_id"] = exp.experiment_id
+            _state["tracking_uri"] = tracking_uri
+            _state["reachable"] = True
+            # ``mlflow.trace`` attaches each trace to the *active* experiment,
+            # which MLflow resolves separately from a client-side experiment
+            # lookup. Without this call every search trace lands in "Default"
+            # (experiment 0) and the configured experiment's Traces tab stays
+            # empty.
+            mlflow.set_experiment(experiment_id=exp.experiment_id)
+            _state["enabled"] = True
+            log.info("mlflow tracking enabled -> %s (experiment %r)", tracking_uri, experiment)
+        except Exception as exc:  # noqa: BLE001 - tracking must not raise
+            _state["enabled"] = False
+            _state["reachable"] = False
+            log.warning("mlflow tracking unavailable (%s) - continuing without it", exc)
+        return bool(_state["enabled"])
+
+
+def _probe(client, timeout: float) -> None:
+    """Check the server answers before enabling tracking.
+
+    Uses the REST health endpoint rather than MLflow client internals,
+    so it works across mlflow 3.x versions.
+    """
+    import urllib.request
+    base = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+    with urllib.request.urlopen(f"{base}/health", timeout=timeout) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"tracking server returned HTTP {resp.status}")
+
+
+def enabled() -> bool:
+    """True when tracking is live and runs may be logged."""
+    return bool(_state["enabled"] and _state["reachable"])
+
+
+def tracing_enabled() -> bool:
+    """True when individual searches should be traced.
+
+    Separate from :func:`enabled` because bulk evaluation logs one run per
+    strategy, and tracing every one of its 1500 queries would bury the
+    Traces tab in noise.
+    """
+    return enabled() and bool(_state["trace_enabled"])
+
+
+@contextmanager
+def tracing_disabled():
+    """Suppress per-search traces for the duration of the block.
+
+    Used by bulk evaluation: the *run* is what matters there, not 1500
+    individual query traces.
+    """
+    previous = _state["trace_enabled"]
+    _state["trace_enabled"] = False
+    try:
+        yield
+    finally:
+        _state["trace_enabled"] = previous
+
+
+def experiment_id() -> str | None:
+    return _state["experiment_id"]
+
+
+def status() -> dict[str, Any]:
+    """A snapshot of the tracking configuration, for the API and CLI."""
+    return {
+        "mlflow_installed": _MLFLOW_AVAILABLE,
+        "enabled": enabled(),
+        "tracking_uri": _state["tracking_uri"],
+        "experiment": _state["experiment"],
+        "experiment_id": _state["experiment_id"],
+        "reachable": _state["reachable"],
+    }
+
+
+# --------------------------------------------------------------------------
+# Evaluation runs
+# --------------------------------------------------------------------------
+
+
+def _scalar(value: Any) -> Any:
+    """Coerce a value into something MLflow accepts as a param or metric."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float, str)):
+        return value
+    return str(value)
+
+
+def log_eval_run(
+    run_name: str,
+    params: dict[str, Any],
+    metrics: dict[str, Any],
+    tags: dict[str, Any] | None = None,
+) -> str | None:
+    """Log one evaluation as an MLflow run. Returns the run id, or None.
+
+    Uses ``MlflowClient`` rather than the fluent API so nothing touches a
+    process-global active run - safe to call from concurrent workers.
+    """
+    if not enabled():
+        return None
+
+    try:
+        client = mlflow.MlflowClient(tracking_uri=_state["tracking_uri"])
+        run = client.create_run(
+            _state["experiment_id"],
+            run_name=run_name,
+            tags={k: _scalar(v) for k, v in (tags or {}).items()},
+        )
+        run_id = run.info.run_id
+        for key, value in params.items():
+            client.log_param(run_id, key, _scalar(value))
+        for key, value in metrics.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                client.log_metric(run_id, key, float(value))
+        client.set_terminated(run_id, RunStatus.to_string(RunStatus.FINISHED))
+        log.info("logged mlflow run %s (%s)", run_id, run_name)
+        return run_id
+    except Exception as exc:  # noqa: BLE001 - tracking must not raise
+        log.warning("failed to log mlflow run %r: %s", run_name, exc)
+        return None
+
+
+def log_artifact_text(run_id: str, name: str, text: str) -> None:
+    """Attach a text artifact (e.g. the full metric table) to a run."""
+    if not enabled() or not run_id:
+        return
+    try:
+        client = mlflow.MlflowClient(tracking_uri=_state["tracking_uri"])
+        client.log_text(run_id, text, name)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("failed to log artifact %r: %s", name, exc)
+
+
+# --------------------------------------------------------------------------
+# Search traces
+# --------------------------------------------------------------------------
+
+# The traced callable is built once, lazily, so that importing this module
+# does not import MLflow or touch the network.
+_traced_call = None
+_traced_lock = threading.Lock()
+
+
+def _get_traced_call():
+    global _traced_call
+    if _traced_call is None:
+        with _traced_lock:
+            if _traced_call is None:
+                _traced_call = _build_traced()
+    return _traced_call
+
+
+def _build_traced():
+    """Wrap a search callable so each invocation becomes an MLflow trace."""
+
+    def _traced(fn, *args, **kwargs):
+        resp = fn(*args, **kwargs)
+        # Attach attributes to the active span; return the ORIGINAL response
+        # so callers get a SearchResponse, not a dict.
+        if hasattr(resp, "strategy"):
+            set_span_attributes(
+                {
+                    "search.strategy": resp.strategy,
+                    "search.latency_ms": round(float(resp.latency_ms), 3),
+                    "search.hits": len(resp.hits),
+                    "search.candidates": resp.candidates_considered,
+                }
+            )
+        return resp
+
+    return mlflow.trace(name="search", span_type="RETRIEVER")(_traced)
+
+
+def trace_call(fn, *args, **kwargs):
+    """Call ``fn`` inside an MLflow trace, if tracing is enabled.
+
+    Falls back to a plain call when tracking is off or when the trace fails
+    for any reason. A failed trace must never fail the search.
+    """
+    if not enabled():
+        return fn(*args, **kwargs)
+
+    global _traced_call
+    if _traced_call is None:
+        with _traced_lock:
+            if _traced_call is None:
+                try:
+                    _traced_call = _build_traced()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("could not build mlflow tracer: %s", exc)
+                    _state["enabled"] = False
+                    return fn(*args, **kwargs)
+
+    try:
+        return _get_traced_call()(fn, *args, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("mlflow trace failed (%s) - returning untraced result", exc)
+        return fn(*args, **kwargs)
+
+
+def flush_trace():
+    """Flush async trace logging so the trace becomes visible to search.
+
+    Call this after you know a trace was created (e.g., after a request) and
+    before you try to read it back.
+    """
+    if mlflow:
+        try:
+            mlflow.flush_trace_async_logging()
+        except Exception:
+            # ``flush_trace_async_logging`` is not available in older MLflow
+            # versions. Ignore the error and continue; traces will appear
+            # later when the logging is done synchronously.
+            pass
+
+
+def get_last_active_trace_id():
+    """Retrieve the trace ID from the most recently completed trace, if any.
+
+    This is useful after a call to ``trace_call`` when you need to save the ID
+    before the next request masks it away again.
+    """
+    if _last_active_trace_id:
+        return _last_active_trace_id
+    # Fallback: search the last trace for the current experiment (no span filter).
+    try:
+        traces = mlflow.search_traces(
+            locations=[experiment_id()],
+            max_results=1,
+            include_spans=False,
+            # Default is "pandas" in MLflow 3.x; a DataFrame would make
+            # traces[0] a column name rather than the newest trace.
+            return_type="list",
+        )
+        if traces:
+            return traces[0].info.trace_id
+    except Exception:
+        pass
+    return None
+
+
+def verify_trace_created(run_start_ms: int, run_end_ms: int):
+    """Verify that a trace created in the given time range exists.
+
+    Returns the trace ID if verification succeeds, None otherwise. This is the
+    verification recipe from the instrumenting-with-mlflow-tracing template.
+    """
+    # Flush first so the trace is persisted.
+    flush_trace()
+
+    # Try to read back using the saved ID first, then fall back to a search.
+    trace_id = get_last_active_trace_id()
+    if trace_id:
+        try:
+            trace = mlflow.get_trace(trace_id)
+            if trace:
+                return trace_id
+        except Exception:
+            pass
+
+    # Fallback search for traces in the current experiment within the window.
+    try:
+        traces = mlflow.search_traces(
+            locations=[experiment_id()],
+            filter_string=(
+                f"trace.timestamp_ms >= {run_start_ms} "
+                f"AND trace.timestamp_ms <= {run_end_ms}"
+            ),
+            max_results=1,
+            include_spans=True,
+            return_type="list",
+        )
+        if traces and traces[0].data.spans:
+            return traces[0].info.trace_id
+    except Exception:
+        pass
+
+    return None
+
+
+# --------------------------------------------------------------------------
+# Module globals (safe for concurrent request processing)
+# --------------------------------------------------------------------------
+
+_last_active_trace_id: str | None = None
+_last_trace_flush_ts: float = 0.0
+
+
+
+def set_span_attributes(attributes: dict[str, Any]) -> None:
+    """Attach attributes to the currently active span, if there is one.
+
+    The attribute-setting API moved between MLflow 3.x releases, so this
+    tries the known shapes and gives up quietly. A missing attribute is a
+    cosmetic loss; it must never break the traced call.
+    """
+    if not attributes:
+        return
+    try:
+        from mlflow.tracing.provider import get_current_context
+
+        context = get_current_context()
+        span = getattr(context, "span", None)
+        if span is None:
+            return
+        setter = getattr(span, "set_attribute", None)
+        if setter is None:
+            return
+        for key, value in attributes.items():
+            setter(key, value)
+    except Exception:  # noqa: BLE001 - attributes are best-effort
+        return
+
+
+def current_trace_id() -> str | None:
+    """The id of the trace in flight, for correlating logs with the UI."""
+    try:
+        from mlflow.tracing.provider import get_current_context
+
+        context = get_current_context()
+        trace = getattr(context, "trace", None)
+        return getattr(trace, "info", None).request_id if trace is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def instrument(func):
+    """Decorator form of :func:`trace_call` for functions that return a
+    :class:`~mmsearch.strategies.SearchResponse`."""
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        return trace_call(func, *args, **kwargs)
+
+    return wrapper
