@@ -388,15 +388,33 @@ Every setting is an environment variable with a local default (`MM_` prefix):
 ```bash
 make test              # unit tests — no external services
 make test-integration  # against a live Qdrant
+make test-all          # both
+
+make venv              # isolated venv from uv.lock (CPU torch)
+make venv-gpu          # swap to CUDA torch build
+make install           # install runtime deps (alias for venv)
+make lock              # re-resolve and rewrite uv.lock
+make lock-check        # fail if uv.lock is out of date
+
 make ingest            # embed + index      (LIMIT=1000)
+make ingest-skip       # incremental index, skip existing points
+make ingest-prune      # incremental index, delete stale points
+make reindex           # drop + recreate collections, then ingest
+make reset             # delete both collections
+
 make api               # start the API      (PORT=8110)
 make api-bg            # background + api-stop / api-health / api-smoke
+make check-port        # fail fast if API port is bound
+
 make search            # query              (QUERY="..." STRATEGY=hybrid)
 make similar           # image-to-image     (ASSET_ID=...)
 make rerank            # late interaction
+make describe          # collection schemas
+
 make eval              # measure quality
 make tune              # sweep fusion weights on the tune split
 make validate          # score on the held-out split
+
 make dataset-sync      # build the tune/holdout golden datasets once
 make datasets          # list stored MLflow datasets
 make mlflow-datasets   # same, through the mlflow CLI on the right server
@@ -404,8 +422,12 @@ make dataset-show      # print records (DATASET_NAME=... LIMIT=10)
 make eval-dataset      # score one stored dataset (DATASET_NAME=...)
 make tune-dataset      # sweep weights against the stored tune dataset
 make experiment        # tune-dataset + eval-dataset + dataset links
+
 make up / down / logs  # the Qdrant stack
+make ps                # show running containers
 make fmt / lint        # ruff
+make clean             # remove caches and build artifacts
+make smoke             # end-to-end check against a running stack
 ```
 
 Every target takes overrides: `make ingest LIMIT=500`,
@@ -415,10 +437,10 @@ Every target takes overrides: `make ingest LIMIT=500`,
 this machine, so the API defaults to **8110**. `make api` runs a `check-port`
 guard first and refuses to start on a bound port rather than failing silently.
 
-**pytest note.** The venv inherits system site-packages, which registers a
-`langsmith` pytest plugin that pulls in `deepeval` → `openai` → `distro`
-(missing). The Makefile exports `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` so the suite
-loads only what it needs.
+**pytest note.** The venv is created isolated (no `--system-site-packages`), so
+nothing leaks from the user site anymore. The suite sets
+`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` so third-party plugins (e.g. the `langsmith`
+plugin that pulls `deepeval` → `openai` → `distro`) do not load.
 
 ### Model choice
 
