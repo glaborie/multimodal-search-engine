@@ -15,10 +15,11 @@ PY := .venv/bin/python
 UV := uv
 COMPOSE := docker compose
 
-# The venv inherits system site-packages, which registers a `langsmith`
-# pytest plugin that imports deepeval -> openai -> distro (not installed).
-# Disable third-party plugin autoload so the suite loads only what it needs.
-export PYTEST_DISABLE_PLUGIN_AUTOLOAD := 1
+# Pinned torch builds for `venv-gpu`. Keep these in step with the versions in
+# uv.lock (the CPU wheels) and with TORCH_FLAVOR in the Dockerfile.
+TORCH_VERSION   ?= 2.14.1
+TORCHVISION_VERSION ?= 0.29.1
+CUDA_INDEX      ?= pytorch-cu130
 
 # --- configuration (override on the command line) ----------------------
 DATASET       ?= jxie/flickr8k
@@ -44,16 +45,34 @@ help: ## Show this help
 	@echo "Common overrides: LIMIT=500 CAPTIONS=5 QUERY=\"...\" STRATEGY=dense DATASET_NAME=flickr8k-golden-holdout"
 
 # --- environment --------------------------------------------------------
+# The venv is a real isolated environment built from uv.lock: nothing is
+# borrowed from ~/.local, so a stale system MLflow or a broken openai/distro
+# pair cannot leak into the test run or the API.
 .PHONY: venv
-venv: ## Create the virtualenv (reuses the system CUDA torch build)
-	$(UV) venv --python 3.10 --system-site-packages .venv
-	$(UV) pip install --no-deps -e .
-	$(UV) pip install -q pytest ruff
+venv: ## Create the isolated venv from uv.lock (CPU torch)
+	@if grep -qs 'include-system-site-packages = true' .venv/pyvenv.cfg; then \
+		echo "recreating .venv: it was built with --system-site-packages and is not isolated"; \
+		rm -rf .venv; \
+	fi
+	$(UV) sync --locked --extra dev --python 3.10
+	@$(PY) -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available())"
+
+.PHONY: venv-gpu
+venv-gpu: venv ## Rebuild the venv with the CUDA torch build
+	$(UV) pip install --python $(PY) --index $(CUDA_INDEX) \
+		"torch==$(TORCH_VERSION)+cu130" "torchvision==$(TORCHVISION_VERSION)+cu130"
+	@$(PY) -c "import torch; print('torch', torch.__version__, '| cuda', torch.cuda.is_available())"
 
 .PHONY: install
-install: venv ## Install runtime dependencies
-	$(UV) pip install -q "qdrant-client>=1.20,<1.21" "fastembed>=0.9" \
-		"huggingface-hub>=0.34,<1.0" "transformers>=4.57" "datasets>=4,<5"
+install: venv ## Install runtime dependencies (alias for venv)
+
+.PHONY: lock
+lock: ## Re-resolve and rewrite uv.lock
+	$(UV) lock
+
+.PHONY: lock-check
+lock-check: ## Fail if uv.lock is out of date with pyproject.toml
+	$(UV) lock --check
 
 # --- stack --------------------------------------------------------------
 .PHONY: up
@@ -252,12 +271,12 @@ test-all: test test-integration ## Run every test
 
 .PHONY: lint
 lint: ## Lint the source tree
-	ruff check src/ tests/
+	$(PY) -m ruff check src/ tests/
 
 .PHONY: fmt
 fmt: ## Auto-fix lint issues and normalise formatting
-	ruff check --fix src/ tests/
-	ruff format src/ tests/
+	$(PY) -m ruff check --fix src/ tests/
+	$(PY) -m ruff format src/ tests/
 
 # --- housekeeping -------------------------------------------------------
 .PHONY: clean

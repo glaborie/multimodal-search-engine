@@ -1,0 +1,36 @@
+# The image is built from pyproject.toml + uv.lock + src/, nothing else.
+# Without this, the build context is dominated by the local venv (~1.6 GB),
+# the MLflow store and the Hugging Face cache.
+.venv/
+venv/
+.git/
+.github/
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+data/
+mlruns/
+mlflow.db
+graphify-out/
+*.log
+
+.env
+.env.*
+!.env.example
+
+.vscode/
+.idea/
+.DS_Store
+
+.opencode/
+.skills/
+
+tests/
+docs/

@@ -40,6 +40,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # "cuda" swaps the locked CPU torch wheel for the CUDA build. Also
+        # needs `MM_DEVICE=cuda` at runtime and a GPU reservation below.
+        TORCH_FLAVOR: ${MM_TORCH_FLAVOR:-cpu}
     container_name: mmsearch_api
     command: python -m uvicorn mmsearch.api:app --host 0.0.0.0 --port 8100
     ports:
@@ -146,7 +150,14 @@ services:
     restart: "no"
 
   mlflow:
-    image: ghcr.io/mlflow/mlflow:${MLFLOW_VERSION:-v3.17.2}
+    # Built from docker/mlflow: the upstream image has no Postgres or S3
+    # driver, and installing them at every start was a network round-trip in
+    # the boot path with an unpinned version each time.
+    build:
+      context: ./docker/mlflow
+      args:
+        MLFLOW_VERSION: ${MLFLOW_VERSION:-v3.17.2}
+    image: mmsearch-mlflow:${MLFLOW_VERSION:-v3.17.2}
     container_name: mmsearch_mlflow
     depends_on:
       postgres:
@@ -172,7 +183,6 @@ services:
       MLFLOW_PORT: "5000"
     command: >
       /bin/bash -c "
-        pip install --no-cache-dir 'psycopg[binary]' psycopg2-binary boto3 &&
         mlflow server
           --backend-store-uri "${MLFLOW_BACKEND_STORE_URI:-postgresql://mlflow:mlflow@postgres:5432/mlflow}"
           --artifacts-destination "${MLFLOW_ARTIFACTS_DESTINATION:-s3://mlflow}"

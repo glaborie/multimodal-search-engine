@@ -21,6 +21,10 @@ dependencies = [
     "transformers>=4.57",
     "torch>=2.11",
     "torchvision>=0.26",
+    # Late-interaction (ColBERT) reranking runs through the FastEmbed ONNX
+    # runtime; the raw checkpoint through transformers needs the query/passage
+    # asymmetry and projection layer reimplemented by hand.
+    "fastembed>=0.9",
     # Must match the MLflow server image pinned in compose.yml.
     "mlflow>=3.17,<3.18",
 ]
@@ -31,6 +35,25 @@ dev = [
     "pytest-cov>=5.0",
     "ruff>=0.4",
 ]
+
+# --- torch flavour ------------------------------------------------------
+# torch is never resolved from PyPI: the default wheel there is the CUDA
+# build, which drags in ~4 GB of nvidia/* wheels that a CPU deployment can
+# never use. The lock is pinned to the CPU index; `make venv-gpu` and
+# `--build-arg TORCH_FLAVOR=cuda` swap in the CUDA build explicitly.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+torchvision = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
 
 [project.scripts]
 mmsearch = "mmsearch.cli:main"
