@@ -224,9 +224,7 @@ def ui(q: str = "", strategy: str = "hybrid", limit: int = 24) -> HTMLResponse:
     try:
         resp = engine.search(req)
     except ValueError as exc:
-        return HTMLResponse(
-            _ui_page(page + f"<p class='empty'>{html.escape(str(exc))}</p>")
-        )
+        return HTMLResponse(_ui_page(page + f"<p class='empty'>{html.escape(str(exc))}</p>"))
 
     cards = "".join(
         f"<figure class='card'>"

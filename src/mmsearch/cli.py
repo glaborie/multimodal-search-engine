@@ -1,13 +1,13 @@
 """Command-line interface.
 
-    mmsearch setup                       create collections
-    mmsearch index --limit 2000          ingest and embed a dataset
-    mmsearch search "a dog on a beach"   query the index
-    mmsearch eval --limit 200            measure retrieval quality
-    mmsearch eval --dataset-name NAME    evaluate a stored golden dataset
-    mmsearch dataset list|show|sync      manage the stored golden datasets
-    mmsearch describe                    show collection schemas
-    mmsearch show <asset-id>             save the image behind a search hit
+mmsearch setup                       create collections
+mmsearch index --limit 2000          ingest and embed a dataset
+mmsearch search "a dog on a beach"   query the index
+mmsearch eval --limit 200            measure retrieval quality
+mmsearch eval --dataset-name NAME    evaluate a stored golden dataset
+mmsearch dataset list|show|sync      manage the stored golden datasets
+mmsearch describe                    show collection schemas
+mmsearch show <asset-id>             save the image behind a search hit
 """
 
 from __future__ import annotations
@@ -180,9 +180,7 @@ def cmd_eval(args) -> int:
         dataset_name = None
         if not args.no_mlflow:
             candidate = f"{s.dataset.split('/')[-1]}-golden-{split}"
-            dataset = mlflow_tracking.ensure_golden_dataset(
-                candidate, golden_to_records(golden)
-            )
+            dataset = mlflow_tracking.ensure_golden_dataset(candidate, golden_to_records(golden))
             if dataset:
                 dataset_name = dataset["name"]
                 print(
@@ -301,10 +299,7 @@ def cmd_dataset_sync(args) -> int:
         )
         if info:
             written += 1
-            print(
-                f"{info['name']:<30} {info['records']:>7} records  "
-                f"id {info['dataset_id']}"
-            )
+            print(f"{info['name']:<30} {info['records']:>7} records  id {info['dataset_id']}")
         else:
             print(f"{base}-golden-{split}: not recorded (MLflow disabled or unreachable)")
     return 0 if written else 1
@@ -377,7 +372,9 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="seed asset for the `similar` (image-to-image) strategy",
     )
-    p.add_argument("--strategy", default="hybrid", choices=["dense", "hybrid", "rerank", "similar", "diverse"])
+    p.add_argument(
+        "--strategy", default="hybrid", choices=["dense", "hybrid", "rerank", "similar", "diverse"]
+    )
     p.add_argument(
         "--fusion",
         default="rrf_weighted",
@@ -444,9 +441,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("dataset", help="manage MLflow golden datasets")
     ds = p.add_subparsers(dest="dataset_command", required=True)
-    ds.add_parser("list", help="list stored golden datasets").set_defaults(
-        func=cmd_dataset_list
-    )
+    ds.add_parser("list", help="list stored golden datasets").set_defaults(func=cmd_dataset_list)
     q = ds.add_parser("show", help="print records from a stored dataset")
     q.add_argument("name", help="dataset name, e.g. flickr8k-golden-holdout")
     q.add_argument("--limit", type=int, default=10)

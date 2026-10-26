@@ -1,0 +1,3 @@
+[submodule ".skills/mlflow"]
+	path = .skills/mlflow
+	url = https://github.com/mlflow/skills.git

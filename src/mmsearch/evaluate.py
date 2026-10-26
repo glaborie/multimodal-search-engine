@@ -467,8 +467,7 @@ def split_golden(golden: list[GoldenCase], mode: str) -> list[GoldenCase]:
             if aid not in asset_order:
                 asset_order.append(aid)
     buckets = {
-        aid: ("tune" if index % 2 == 0 else "holdout")
-        for index, aid in enumerate(asset_order)
+        aid: ("tune" if index % 2 == 0 else "holdout") for index, aid in enumerate(asset_order)
     }
 
     keep: list[GoldenCase] = []

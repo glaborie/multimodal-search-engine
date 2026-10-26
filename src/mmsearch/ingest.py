@@ -134,9 +134,7 @@ def _parse_asset_id(asset_id: str) -> tuple[str, str, int, int]:
             int(row),
         )
     except ValueError as exc:
-        raise ValueError(
-            f"not an asset id ('dataset:shard:row_group:row'): {asset_id!r}"
-        ) from exc
+        raise ValueError(f"not an asset id ('dataset:shard:row_group:row'): {asset_id!r}") from exc
 
 
 def load_asset(asset_id: str) -> Asset:
@@ -307,7 +305,10 @@ def index_assets(
     stats["seconds"] = time.perf_counter() - started
     log.info(
         "indexed %d assets (%d skipped, %d pruned) in %.1fs",
-        stats["indexed"], stats["skipped"], stats["deleted_stale"], stats["seconds"],
+        stats["indexed"],
+        stats["skipped"],
+        stats["deleted_stale"],
+        stats["seconds"],
     )
     return stats
 

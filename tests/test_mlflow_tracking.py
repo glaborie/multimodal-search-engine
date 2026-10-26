@@ -18,9 +18,7 @@ from mmsearch import mlflow_tracking
 def _reset_tracking_state():
     """Configure() memoises into a module global; leaks between tests."""
     saved = dict(mlflow_tracking._state)
-    mlflow_tracking._state.update(
-        configured=False, enabled=False, reachable=False, retry_at=0.0
-    )
+    mlflow_tracking._state.update(configured=False, enabled=False, reachable=False, retry_at=0.0)
     yield
     mlflow_tracking._state.clear()
     mlflow_tracking._state.update(saved)
@@ -162,7 +160,7 @@ def test_trace_call_remembers_the_trace_id(monkeypatch):
     """A trace whose id is never stored is only findable by racing search."""
     span = _RecordingSpan("tr-9")
     fake = SimpleNamespace(
-        trace=lambda name, span_type: (lambda fn: fn),
+        trace=lambda name, span_type: lambda fn: fn,
         get_current_active_span=lambda: span,
     )
     monkeypatch.setattr(mlflow_tracking, "mlflow", fake)
@@ -171,9 +169,7 @@ def test_trace_call_remembers_the_trace_id(monkeypatch):
     monkeypatch.setattr(mlflow_tracking, "enabled", lambda: True)
 
     response = mlflow_tracking.trace_call(
-        lambda: SimpleNamespace(
-            strategy="dense", latency_ms=1.5, hits=[], candidates_considered=0
-        )
+        lambda: SimpleNamespace(strategy="dense", latency_ms=1.5, hits=[], candidates_considered=0)
     )
 
     assert response.strategy == "dense"
@@ -220,4 +216,3 @@ def test_configure_retries_after_a_failed_probe(monkeypatch):
     mlflow_tracking._state["retry_at"] = 0.0
     assert mlflow_tracking.configure("http://example:5000") is True
     assert mlflow_tracking.enabled()
-

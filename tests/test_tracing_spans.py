@@ -58,9 +58,7 @@ class _FakeClient:
 
     def query_points_groups(self, collection_name, **kwargs):
         return SimpleNamespace(
-            groups=[
-                SimpleNamespace(hits=[p]) for p in self.points_by_collection[collection_name]
-            ]
+            groups=[SimpleNamespace(hits=[p]) for p in self.points_by_collection[collection_name]]
         )
 
 
@@ -161,9 +159,7 @@ def test_child_span_records_an_exception_and_re_raises(monkeypatch):
     monkeypatch.setattr(
         mlflow_tracking,
         "mlflow",
-        SimpleNamespace(
-            get_current_active_span=lambda: object(), start_span=lambda **kwargs: cm
-        ),
+        SimpleNamespace(get_current_active_span=lambda: object(), start_span=lambda **kwargs: cm),
     )
 
     with pytest.raises(ValueError):

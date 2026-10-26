@@ -118,9 +118,7 @@ def _build_filter(req: SearchRequest) -> models.Filter | None:
             )
         )
     if req.source:
-        must.append(
-            models.FieldCondition(key="source", match=models.MatchValue(value=req.source))
-        )
+        must.append(models.FieldCondition(key="source", match=models.MatchValue(value=req.source)))
 
     if not must:
         return None
@@ -237,7 +235,9 @@ class SearchEngine:
             # 1.20.
             prefetch = [
                 models.Prefetch(
-                    query=models.TextQuery(text=req.text) if req.text else models.TextQuery(text=""),
+                    query=models.TextQuery(text=req.text)
+                    if req.text
+                    else models.TextQuery(text=""),
                     using="caption",
                     limit=req.candidate_limit,
                     filter=query_filter,
@@ -368,18 +368,14 @@ class SearchEngine:
             # result count comes from the outer query's limit.
             raw = self.client.query_points(
                 collection_name=self.dense_collection,
-                query=models.RecommendQuery(
-                    recommend=models.RecommendInput(positive=[point.id])
-                ),
+                query=models.RecommendQuery(recommend=models.RecommendInput(positive=[point.id])),
                 using=req.using,
                 limit=req.limit + 1,  # over-fetch: the seed comes back too
                 query_filter=_build_filter(req),
                 with_payload=True,
             )
             # "More like this" should not return the source item itself.
-            hits = [
-                h for h in _to_hits(raw.points, req.strategy) if h.id != point.id
-            ][: req.limit]
+            hits = [h for h in _to_hits(raw.points, req.strategy) if h.id != point.id][: req.limit]
             _annotate(span, {"search.hit_ids": [h.id for h in hits]})
         return SearchResponse(
             hits=hits,
@@ -389,9 +385,7 @@ class SearchEngine:
             notes=["recommendation API seeded from an indexed asset"],
         )
 
-    def _rerank(
-        self, req: SearchRequest, started: float, notes: list[str]
-    ) -> SearchResponse:
+    def _rerank(self, req: SearchRequest, started: float, notes: list[str]) -> SearchResponse:
         """Two-stage retrieval: dense/hybrid recall, then late interaction.
 
         Stage 1 produces a candidate pool; stage 2 rescores those candidates

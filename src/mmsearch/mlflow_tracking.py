@@ -162,6 +162,7 @@ def _probe(client, timeout: float) -> None:
     so it works across mlflow 3.x versions.
     """
     import urllib.request
+
     base = os.environ.get("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
     with urllib.request.urlopen(f"{base}/health", timeout=timeout) as resp:
         if resp.status != 200:
@@ -332,9 +333,7 @@ def ensure_golden_dataset(
         from mlflow.genai.datasets import create_dataset, search_datasets
 
         experiment_id = _state["experiment_id"]
-        existing = search_datasets(
-            experiment_ids=experiment_id, filter_string=f"name = '{name}'"
-        )
+        existing = search_datasets(experiment_ids=experiment_id, filter_string=f"name = '{name}'")
         if existing:
             dataset = existing[0]
             if len(dataset.to_df()) != len(records):
@@ -534,9 +533,7 @@ def trace_query(run_id: str | None, *, query: str, strategy: str, fn):
         return fn(), None, None
 
     try:
-        span_cm = mlflow.start_span(
-            name="search", span_type="RETRIEVER", run_id=run_id
-        )
+        span_cm = mlflow.start_span(name="search", span_type="RETRIEVER", run_id=run_id)
     except Exception as exc:  # noqa: BLE001
         log.warning("could not start eval trace (%s) - running untraced", exc)
         return fn(), None, None
@@ -560,7 +557,9 @@ def trace_query(run_id: str | None, *, query: str, strategy: str, fn):
                 },
             )
             _span_best_effort(span, "set_attribute", "search.strategy", strategy)
-            _span_best_effort(span, "set_attribute", "search.latency_ms", round(float(response.latency_ms), 3))
+            _span_best_effort(
+                span, "set_attribute", "search.latency_ms", round(float(response.latency_ms), 3)
+            )
             _span_best_effort(span, "set_attribute", "search.hits", len(response.hits))
             trace_id, span_id = span.trace_id, span.span_id
     except Exception as exc:  # noqa: BLE001
@@ -679,8 +678,7 @@ def verify_trace_created(run_start_ms: int, run_end_ms: int):
         traces = mlflow.search_traces(
             locations=[experiment_id()],
             filter_string=(
-                f"trace.timestamp_ms >= {run_start_ms} "
-                f"AND trace.timestamp_ms <= {run_end_ms}"
+                f"trace.timestamp_ms >= {run_start_ms} AND trace.timestamp_ms <= {run_end_ms}"
             ),
             max_results=1,
             include_spans=True,
@@ -700,7 +698,6 @@ def verify_trace_created(run_start_ms: int, run_end_ms: int):
 
 _last_active_trace_id: str | None = None
 _last_trace_flush_ts: float = 0.0
-
 
 
 def set_span_attributes(attributes: dict[str, Any]) -> None:
@@ -751,9 +748,7 @@ def _start_child_span(name: str, span_type: str, attributes: dict[str, Any] | No
 
 
 @contextmanager
-def child_span(
-    name: str, *, span_type: str = "CHAIN", attributes: dict[str, Any] | None = None
-):
+def child_span(name: str, *, span_type: str = "CHAIN", attributes: dict[str, Any] | None = None):
     """Run a block as a child span of the active trace.
 
     Yields the span, or ``None`` when tracing is off. Exceptions from the
