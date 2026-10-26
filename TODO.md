@@ -121,17 +121,17 @@ exist in 3.17.2, so it silently no-ops. The working API is
 
 ## 3. Reproducibility is currently accidental
 
-- [ ] `mmsearch-api` is **6.8 GB** and ships `torch 2.14.1+cu130` with
+- [x] `mmsearch-api` is **6.8 GB** and ships `torch 2.14.1+cu130` with
   `torch.cuda.is_available() == False`. Install from
   `https://download.pytorch.org/whl/cpu` (build arg for the GPU case).
-- [ ] Requirements are open-ended (`torch>=2.11`, `transformers>=4.57`, …).
+- [x] Requirements are open-ended (`torch>=2.11`, `transformers>=4.57`, …).
   A `uv lock` (or pip-compile) makes builds deterministic and faster.
-- [ ] `make venv` uses `uv venv --system-site-packages` + `--no-deps`, so
+- [x] `make venv` uses `uv venv --system-site-packages` + `--no-deps`, so
   `.venv` silently borrows `fastapi`/`uvicorn` from `~/.local` — the same user
   site that had the stale MLflow and the broken `openai`/`distro` pair that
   forces `pytest -p no:deepeval`. Use a real isolated venv with an explicit
   CUDA torch index.
-- [ ] The MLflow container `pip install`s `psycopg`/`boto3` on every start;
+- [x] The MLflow container `pip install`s `psycopg`/`boto3` on every start;
   bake a small pinned image.
 
 **Effort: M.**
@@ -140,10 +140,10 @@ exist in 3.17.2, so it silently no-ops. The working API is
 
 ## 4. Indexing holds the dataset in RAM and redoes work
 
-- [ ] `cmd_index` does `assets = list(load_assets(...))` — every decoded PIL
+- [x] `cmd_index` does `assets = list(load_assets(...))` — every decoded PIL
   image is resident before a single vector is computed (~0.5 GB per 1k images,
   ~4 GB for the full 8k). Make `index_assets` consume an iterator.
-- [ ] No incremental path: a second `index --limit 2000` re-embeds everything.
+- [x] No incremental path: a second `index --limit 2000` re-embeds everything.
   Scroll existing point ids, skip them, add `--prune` for stale points.
 
 **Effort: S–M. Done.** (commit 5fe4132)

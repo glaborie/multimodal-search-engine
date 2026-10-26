@@ -34,7 +34,5 @@ mlruns/
 # skills
 .skills/
 
-# Scratch
-TODO.md
 docker-stats.log
 docker-stats.sh
