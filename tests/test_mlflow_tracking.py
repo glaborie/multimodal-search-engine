@@ -7,7 +7,23 @@ contract without needing a tracking server.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
 from mmsearch import mlflow_tracking
+
+
+@pytest.fixture(autouse=True)
+def _reset_tracking_state():
+    """Configure() memoises into a module global; leaks between tests."""
+    saved = dict(mlflow_tracking._state)
+    mlflow_tracking._state.update(
+        configured=False, enabled=False, reachable=False, retry_at=0.0
+    )
+    yield
+    mlflow_tracking._state.clear()
+    mlflow_tracking._state.update(saved)
 
 
 def test_ensure_golden_dataset_is_a_noop_without_tracking(monkeypatch):
@@ -91,3 +107,117 @@ def test_evaluate_strategy_traces_every_query_and_logs_its_scores(monkeypatch):
     assert scores["hit_at_1"] == 1.0
     assert set(scores) == {"hit_at_1", "reciprocal_rank", "ndcg_at_10"}
     assert result.recall_at[1] == 0.5
+
+
+# ---------------------------------------------------------------------------
+# Span decoration and reachability retry
+# ---------------------------------------------------------------------------
+# On mlflow 3.17.2 ``get_current_context()`` returns an OpenTelemetry context
+# with no ``span``/``trace`` attribute, so the old code silently no-opped and
+# live search spans carried only mlflow's own keys.
+
+
+class _RecordingSpan:
+    def __init__(self, trace_id="tr-1"):
+        self.trace_id = trace_id
+        self.attributes = {}
+
+    def set_attribute(self, key, value):
+        self.attributes[key] = value
+
+
+def test_set_span_attributes_uses_the_active_span(monkeypatch):
+    monkeypatch.setattr(mlflow_tracking, "_MLFLOW_AVAILABLE", True)
+    span = _RecordingSpan()
+    monkeypatch.setattr(
+        mlflow_tracking,
+        "mlflow",
+        SimpleNamespace(get_current_active_span=lambda: span),
+    )
+
+    mlflow_tracking.set_span_attributes({"search.hits": 3, "search.strategy": "dense"})
+
+    assert span.attributes == {"search.hits": 3, "search.strategy": "dense"}
+
+
+def test_set_span_attributes_is_a_noop_without_an_active_span(monkeypatch):
+    monkeypatch.setattr(mlflow_tracking, "_MLFLOW_AVAILABLE", True)
+    monkeypatch.setattr(
+        mlflow_tracking, "mlflow", SimpleNamespace(get_current_active_span=lambda: None)
+    )
+    mlflow_tracking.set_span_attributes({"search.hits": 3})  # must not raise
+
+
+def test_current_trace_id_reads_the_active_span(monkeypatch):
+    monkeypatch.setattr(mlflow_tracking, "_MLFLOW_AVAILABLE", True)
+    monkeypatch.setattr(
+        mlflow_tracking,
+        "mlflow",
+        SimpleNamespace(get_current_active_span=lambda: _RecordingSpan("tr-9")),
+    )
+    assert mlflow_tracking.current_trace_id() == "tr-9"
+
+
+def test_trace_call_remembers_the_trace_id(monkeypatch):
+    """A trace whose id is never stored is only findable by racing search."""
+    span = _RecordingSpan("tr-9")
+    fake = SimpleNamespace(
+        trace=lambda name, span_type: (lambda fn: fn),
+        get_current_active_span=lambda: span,
+    )
+    monkeypatch.setattr(mlflow_tracking, "mlflow", fake)
+    monkeypatch.setattr(mlflow_tracking, "_traced_call", None)
+    monkeypatch.setattr(mlflow_tracking, "_last_active_trace_id", None)
+    monkeypatch.setattr(mlflow_tracking, "enabled", lambda: True)
+
+    response = mlflow_tracking.trace_call(
+        lambda: SimpleNamespace(
+            strategy="dense", latency_ms=1.5, hits=[], candidates_considered=0
+        )
+    )
+
+    assert response.strategy == "dense"
+    assert span.attributes["search.strategy"] == "dense"
+    assert mlflow_tracking.get_last_active_trace_id() == "tr-9"
+
+
+def test_configure_retries_after_a_failed_probe(monkeypatch):
+    """A probe failure at boot must not disable tracking until restart."""
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_experiment_by_name(self, name):
+            return SimpleNamespace(experiment_id="1")
+
+    monkeypatch.setattr(mlflow_tracking, "_MLFLOW_AVAILABLE", True)
+    monkeypatch.setattr(
+        mlflow_tracking,
+        "mlflow",
+        SimpleNamespace(
+            set_tracking_uri=lambda uri: None,
+            MlflowClient=FakeClient,
+            set_experiment=lambda **kwargs: None,
+        ),
+    )
+    probes = []
+
+    def down(client, timeout):
+        probes.append(1)
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(mlflow_tracking, "_probe", down)
+    assert mlflow_tracking.configure("http://example:5000") is False
+
+    # Inside the retry window: no second probe, so a down server does not add
+    # its timeout to every search.
+    assert mlflow_tracking.configure("http://example:5000") is False
+    assert len(probes) == 1
+
+    # Once the window has passed, the next call re-probes and comes up.
+    monkeypatch.setattr(mlflow_tracking, "_probe", lambda client, timeout: None)
+    mlflow_tracking._state["retry_at"] = 0.0
+    assert mlflow_tracking.configure("http://example:5000") is True
+    assert mlflow_tracking.enabled()
+

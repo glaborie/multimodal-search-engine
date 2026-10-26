@@ -36,7 +36,9 @@ from __future__ import annotations
 import functools
 import logging
 import os
+import sys
 import threading
+import time
 from contextlib import contextmanager
 from typing import Any
 
@@ -64,6 +66,11 @@ _HTTP_TIMEOUT = "5"
 _HTTP_MAX_RETRIES = "1"
 _HTTP_BACKOFF = "0"
 
+# How long a failed reachability probe is trusted before the next attempt.
+# Long enough that a down server does not add its timeout to every search,
+# short enough that a server started after us is picked up without a restart.
+_RETRY_AFTER = 30.0
+
 _state_lock = threading.Lock()
 _state: dict[str, Any] = {
     "configured": False,
@@ -74,6 +81,7 @@ _state: dict[str, Any] = {
     "experiment": None,
     "experiment_id": None,
     "warned": False,
+    "retry_at": 0.0,
 }
 
 
@@ -98,6 +106,11 @@ def configure(
     with _state_lock:
         if _state["configured"]:
             return bool(_state["enabled"])
+        # A failed probe used to be cached forever, so MLflow being down at
+        # boot disabled tracing until the process restarted. Retry -- but not
+        # on every call, or a down server becomes the search's latency.
+        if time.monotonic() < _state["retry_at"]:
+            return False
 
         _state["configured"] = True
         _state["experiment"] = experiment
@@ -134,6 +147,10 @@ def configure(
         except Exception as exc:  # noqa: BLE001 - tracking must not raise
             _state["enabled"] = False
             _state["reachable"] = False
+            # Un-arm ``configured`` so a later call re-probes once the retry
+            # window has passed, instead of staying dark until restart.
+            _state["configured"] = False
+            _state["retry_at"] = time.monotonic() + _RETRY_AFTER
             log.warning("mlflow tracking unavailable (%s) - continuing without it", exc)
         return bool(_state["enabled"])
 
@@ -441,6 +458,7 @@ def _build_traced():
     """Wrap a search callable so each invocation becomes an MLflow trace."""
 
     def _traced(fn, *args, **kwargs):
+        global _last_active_trace_id
         resp = fn(*args, **kwargs)
         # Attach attributes to the active span; return the ORIGINAL response
         # so callers get a SearchResponse, not a dict.
@@ -453,6 +471,11 @@ def _build_traced():
                     "search.candidates": resp.candidates_considered,
                 }
             )
+        # Remember the trace this search produced, so a caller that needs the
+        # id can read it back instead of racing the next request for it.
+        trace_id = current_trace_id()
+        if trace_id:
+            _last_active_trace_id = trace_id
         return resp
 
     return mlflow.trace(name="search", span_type="RETRIEVER")(_traced)
@@ -683,17 +706,17 @@ _last_trace_flush_ts: float = 0.0
 def set_span_attributes(attributes: dict[str, Any]) -> None:
     """Attach attributes to the currently active span, if there is one.
 
-    The attribute-setting API moved between MLflow 3.x releases, so this
-    tries the known shapes and gives up quietly. A missing attribute is a
-    cosmetic loss; it must never break the traced call.
+    ``mlflow.get_current_active_span()`` is the API that actually works.
+    ``mlflow.tracing.provider.get_current_context()`` returns an
+    OpenTelemetry context with no ``span`` attribute (verified on 3.17.2), so
+    the previous implementation silently did nothing and live search spans
+    carried only MLflow's own keys. A missing attribute is a cosmetic loss; it
+    must never break the traced call.
     """
-    if not attributes:
+    if not attributes or not _MLFLOW_AVAILABLE:
         return
     try:
-        from mlflow.tracing.provider import get_current_context
-
-        context = get_current_context()
-        span = getattr(context, "span", None)
+        span = mlflow.get_current_active_span()
         if span is None:
             return
         setter = getattr(span, "set_attribute", None)
@@ -705,14 +728,61 @@ def set_span_attributes(attributes: dict[str, Any]) -> None:
         return
 
 
-def current_trace_id() -> str | None:
-    """The id of the trace in flight, for correlating logs with the UI."""
-    try:
-        from mlflow.tracing.provider import get_current_context
+def _start_child_span(name: str, span_type: str, attributes: dict[str, Any] | None):
+    """Open a child span under the active trace, or return ``(None, None)``.
 
-        context = get_current_context()
-        trace = getattr(context, "trace", None)
-        return getattr(trace, "info", None).request_id if trace is not None else None
+    Refusing to open a span when no trace is active is deliberate: ``start_span``
+    would otherwise create a *new root trace* for calls made outside
+    ``trace_call`` (a CLI query, a background job), littering the Traces tab.
+    """
+    if not _MLFLOW_AVAILABLE:
+        return None, None
+    try:
+        if mlflow.get_current_active_span() is None:
+            return None, None
+        span_cm = mlflow.start_span(name=name, span_type=span_type)
+        span = span_cm.__enter__()
+        for key, value in (attributes or {}).items():
+            if value is not None:
+                span.set_attribute(key, value)
+    except Exception:  # noqa: BLE001 - a child span is cosmetic
+        return None, None
+    return span, span_cm
+
+
+@contextmanager
+def child_span(
+    name: str, *, span_type: str = "CHAIN", attributes: dict[str, Any] | None = None
+):
+    """Run a block as a child span of the active trace.
+
+    Yields the span, or ``None`` when tracing is off. Exceptions from the
+    block propagate unchanged: a failed stage must still fail the search.
+    """
+    span, span_cm = _start_child_span(name, span_type, attributes)
+    try:
+        yield span
+    finally:
+        if span_cm is not None:
+            try:
+                # Captures the in-flight exception (if any) so MLflow marks
+                # the span failed rather than silently completing it.
+                span_cm.__exit__(*sys.exc_info())
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def current_trace_id() -> str | None:
+    """The id of the trace in flight, for correlating logs with the UI.
+
+    Read off the active span rather than the OpenTelemetry context, which does
+    not expose the trace (same 3.17.2 API change as ``set_span_attributes``).
+    """
+    if not _MLFLOW_AVAILABLE:
+        return None
+    try:
+        span = mlflow.get_current_active_span()
+        return getattr(span, "trace_id", None) if span is not None else None
     except Exception:  # noqa: BLE001
         return None
 

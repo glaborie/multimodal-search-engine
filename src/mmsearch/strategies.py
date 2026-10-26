@@ -28,6 +28,8 @@ from typing import Any, Literal
 
 from qdrant_client import QdrantClient, models
 
+from mmsearch import mlflow_tracking
+
 log = logging.getLogger(__name__)
 
 FusionMode = Literal["rrf", "dbsf", "rrf_weighted", "formula"]
@@ -77,6 +79,26 @@ class SearchResponse:
     latency_ms: float
     candidates_considered: int = 0
     notes: list[str] = field(default_factory=list)
+
+
+def _span(name: str, *, span_type: str = "CHAIN", **attributes: Any):
+    """A child span under the current trace (a plain block when untraced)."""
+    return mlflow_tracking.child_span(name, span_type=span_type, attributes=attributes)
+
+
+def _annotate(span, attributes: dict[str, Any]) -> None:
+    """Attach late-known attributes (hit ids) to a child span."""
+    if span is None:
+        return
+    try:
+        span.set_attributes(attributes)
+    except Exception:  # noqa: BLE001 - span decoration is cosmetic
+        pass
+
+
+def _ids(points: list[Any], keep: int = 10) -> list[Any]:
+    """The ids a stage returned, truncated: traces are read, not computed on."""
+    return [p.id for p in points[:keep]]
 
 
 def _build_filter(req: SearchRequest) -> models.Filter | None:
@@ -177,8 +199,6 @@ class SearchEngine:
         appears in the Traces tab with its strategy and latency. Tracing
         never changes the result and never fails the search.
         """
-        from mmsearch import mlflow_tracking
-
         if not mlflow_tracking.tracing_enabled():
             return self._search(req)
         return mlflow_tracking.trace_call(self._search, req)
@@ -192,7 +212,18 @@ class SearchEngine:
         if req.strategy == "rerank":
             return self._rerank(req, started, notes)
 
-        vector = self._query_vector(req)
+        # Embedding is a stage of its own: on CPU it is usually the most
+        # expensive part of a search, and it fails independently of Qdrant.
+        with _span(
+            "embed",
+            span_type="EMBEDDING",
+            **{
+                "search.modality": "text" if req.text is not None else "image",
+                "search.text": req.text,
+            },
+        ) as span:
+            vector = self._query_vector(req)
+            _annotate(span, {"search.dim": len(vector) if vector else 0})
         if vector is None:
             raise ValueError("search needs either text, image, or asset_id")
 
@@ -218,15 +249,34 @@ class SearchEngine:
                     filter=query_filter,
                 ),
             ]
-            raw = self.client.query_points(
-                collection_name=self.dense_collection,
-                prefetch=prefetch,
-                query=_fusion_query(req, self.default_weights, self.rrf_k),
-                limit=req.limit,
-                query_filter=query_filter,
-                search_params=search_params,
-                with_payload=True,
-            )
+            weights = req.rrf_weights or self.default_weights
+            # The two legs are prefetches of a *single* server-side request,
+            # so both are described on one span: Qdrant returns only the fused
+            # ordering, and re-fusing the legs client-side was measured to
+            # diverge from the server on 7-11 of 12 queries.
+            with _span(
+                "hybrid",
+                span_type="RETRIEVER",
+                **{
+                    "search.legs": "lexical,dense",
+                    "search.lexical_using": "caption",
+                    "search.lexical_query": req.text,
+                    "search.dense_using": req.using,
+                    "search.fusion": req.fusion,
+                    "search.fusion_weights": list(weights) if weights else None,
+                    "search.candidate_limit": req.candidate_limit,
+                },
+            ) as span:
+                raw = self.client.query_points(
+                    collection_name=self.dense_collection,
+                    prefetch=prefetch,
+                    query=_fusion_query(req, self.default_weights, self.rrf_k),
+                    limit=req.limit,
+                    query_filter=query_filter,
+                    search_params=search_params,
+                    with_payload=True,
+                )
+                _annotate(span, {"search.hit_ids": _ids(raw.points)})
             hits = _to_hits(raw.points, req.strategy)
             return SearchResponse(
                 hits=hits,
@@ -237,28 +287,39 @@ class SearchEngine:
             )
 
         # --- dense: one named vector field ---
-        if req.strategy == "diverse":
-            raw = self.client.query_points(
-                collection_name=self.dense_collection,
-                query=models.NearestQuery(
-                    nearest=vector, mmr=models.Mmr(diversity=req.diversity)
-                ),
-                using=req.using,
-                limit=req.limit,
-                query_filter=query_filter,
-                search_params=search_params,
-                with_payload=True,
-            )
-        else:
-            raw = self.client.query_points(
-                collection_name=self.dense_collection,
-                query=vector,
-                using=req.using,
-                limit=req.limit,
-                query_filter=query_filter,
-                search_params=search_params,
-                with_payload=True,
-            )
+        with _span(
+            "dense",
+            span_type="RETRIEVER",
+            **{
+                "search.using": req.using,
+                "search.text": req.text,
+                "search.limit": req.limit,
+                "search.diversity": req.diversity if req.strategy == "diverse" else None,
+            },
+        ) as span:
+            if req.strategy == "diverse":
+                raw = self.client.query_points(
+                    collection_name=self.dense_collection,
+                    query=models.NearestQuery(
+                        nearest=vector, mmr=models.Mmr(diversity=req.diversity)
+                    ),
+                    using=req.using,
+                    limit=req.limit,
+                    query_filter=query_filter,
+                    search_params=search_params,
+                    with_payload=True,
+                )
+            else:
+                raw = self.client.query_points(
+                    collection_name=self.dense_collection,
+                    query=vector,
+                    using=req.using,
+                    limit=req.limit,
+                    query_filter=query_filter,
+                    search_params=search_params,
+                    with_payload=True,
+                )
+            _annotate(span, {"search.hit_ids": _ids(raw.points)})
 
         return SearchResponse(
             hits=_to_hits(raw.points, req.strategy),
@@ -280,38 +341,46 @@ class SearchEngine:
         # The seed is given as the *asset_id* payload string, but the
         # recommendation API needs the numeric point id and its vector.
         # Look it up through the asset_id keyword index.
-        seed = self.client.scroll(
-            collection_name=self.dense_collection,
-            scroll_filter=models.Filter(
-                must=[
-                    models.FieldCondition(
-                        key="asset_id", match=models.MatchValue(value=req.asset_id)
-                    )
-                ]
-            ),
-            limit=1,
-            with_vectors=[req.using],
-            with_payload=True,
-        )[0]
-        if not seed:
-            raise ValueError(f"seed asset {req.asset_id} not found")
+        with _span(
+            "similar",
+            span_type="RETRIEVER",
+            **{"search.seed_asset_id": req.asset_id, "search.using": req.using},
+        ) as span:
+            seed = self.client.scroll(
+                collection_name=self.dense_collection,
+                scroll_filter=models.Filter(
+                    must=[
+                        models.FieldCondition(
+                            key="asset_id", match=models.MatchValue(value=req.asset_id)
+                        )
+                    ]
+                ),
+                limit=1,
+                with_vectors=[req.using],
+                with_payload=True,
+            )[0]
+            if not seed:
+                raise ValueError(f"seed asset {req.asset_id} not found")
 
-        point = seed[0]
-        # `positive` accepts a point id directly, which is cheaper than
-        # shipping the vector back. RecommendInput takes no `limit` — the
-        # result count comes from the outer query's limit.
-        raw = self.client.query_points(
-            collection_name=self.dense_collection,
-            query=models.RecommendQuery(
-                recommend=models.RecommendInput(positive=[point.id])
-            ),
-            using=req.using,
-            limit=req.limit + 1,  # over-fetch: the seed comes back too
-            query_filter=_build_filter(req),
-            with_payload=True,
-        )
-        # "More like this" should not return the source item itself.
-        hits = [h for h in _to_hits(raw.points, req.strategy) if h.id != point.id][: req.limit]
+            point = seed[0]
+            # `positive` accepts a point id directly, which is cheaper than
+            # shipping the vector back. RecommendInput takes no `limit` — the
+            # result count comes from the outer query's limit.
+            raw = self.client.query_points(
+                collection_name=self.dense_collection,
+                query=models.RecommendQuery(
+                    recommend=models.RecommendInput(positive=[point.id])
+                ),
+                using=req.using,
+                limit=req.limit + 1,  # over-fetch: the seed comes back too
+                query_filter=_build_filter(req),
+                with_payload=True,
+            )
+            # "More like this" should not return the source item itself.
+            hits = [
+                h for h in _to_hits(raw.points, req.strategy) if h.id != point.id
+            ][: req.limit]
+            _annotate(span, {"search.hit_ids": [h.id for h in hits]})
         return SearchResponse(
             hits=hits,
             strategy=req.strategy,
@@ -333,20 +402,47 @@ class SearchEngine:
         if self.colbert is None:
             raise RuntimeError("rerank strategy needs a ColBERT encoder")
 
-        # --- stage 1: candidate generation ---
-        vector = self._query_vector(req)
+        with _span(
+            "embed",
+            span_type="EMBEDDING",
+            **{
+                "search.modality": "text" if req.text is not None else "image",
+                "search.text": req.text,
+            },
+        ) as span:
+            vector = self._query_vector(req)
+            _annotate(span, {"search.dim": len(vector) if vector else 0})
         if vector is None:
             raise ValueError("rerank needs text or image")
         query_filter = _build_filter(req)
 
-        candidates = self.client.query_points(
-            collection_name=self.dense_collection,
-            query=vector,
-            using=req.using,
-            limit=req.candidate_limit,
-            query_filter=query_filter,
-            with_payload=True,
-        ).points
+        # --- stage 1: candidate generation ---
+        # The pool is deliberately far larger than the final limit: stage 2
+        # only reorders what it is given. Its ids are what stage 2 is filtered
+        # by, so they are worth having on the span when a query comes back
+        # empty or slow.
+        with _span(
+            "dense",
+            span_type="RETRIEVER",
+            **{
+                "search.stage": "1-candidates",
+                "search.using": req.using,
+                "search.limit": req.candidate_limit,
+                "search.text": req.text,
+            },
+        ) as span:
+            candidates = self.client.query_points(
+                collection_name=self.dense_collection,
+                query=vector,
+                using=req.using,
+                limit=req.candidate_limit,
+                query_filter=query_filter,
+                with_payload=True,
+            ).points
+            _annotate(
+                span,
+                {"search.hit_ids": _ids(candidates), "search.candidates": len(candidates)},
+            )
 
         if not candidates:
             return SearchResponse(
@@ -354,21 +450,31 @@ class SearchEngine:
             )
 
         # --- stage 2: late interaction over the candidate set ---
-        query_multivector = self.colbert.embed_query(req.text or "")
+        with _span(
+            "rerank",
+            span_type="RERANKER",
+            **{
+                "search.text": req.text or "",
+                "search.candidates": len(candidates),
+                "search.limit": req.limit,
+            },
+        ) as span:
+            query_multivector = self.colbert.embed_query(req.text or "")
 
-        # Restrict the multivector search to the stage-1 candidates.
-        candidate_filter = models.Filter(
-            must=[models.HasIdCondition(has_id=[p.id for p in candidates])]
-        )
+            # Restrict the multivector search to the stage-1 candidates.
+            candidate_filter = models.Filter(
+                must=[models.HasIdCondition(has_id=[p.id for p in candidates])]
+            )
 
-        rescored = self.client.query_points(
-            collection_name=self.rerank_collection,
-            query=query_multivector.tolist(),
-            using="colbert",
-            limit=req.limit,
-            query_filter=candidate_filter,
-            with_payload=True,
-        ).points
+            rescored = self.client.query_points(
+                collection_name=self.rerank_collection,
+                query=query_multivector.tolist(),
+                using="colbert",
+                limit=req.limit,
+                query_filter=candidate_filter,
+                with_payload=True,
+            ).points
+            _annotate(span, {"search.hit_ids": _ids(rescored)})
 
         # Map rescored ids back to the stage-1 payloads. The rerank collection
         # stores only `asset_id`, so the richer payload comes from stage 1.
@@ -403,20 +509,45 @@ class SearchEngine:
     def group_search(self, req: SearchRequest) -> SearchResponse:
         """Grouped retrieval — return the best chunk per parent document."""
         started = time.perf_counter()
-        vector = self._query_vector(req)
+        with _span(
+            "embed",
+            span_type="EMBEDDING",
+            **{
+                "search.modality": "text" if req.text is not None else "image",
+                "search.text": req.text,
+            },
+        ) as span:
+            vector = self._query_vector(req)
+            _annotate(span, {"search.dim": len(vector) if vector else 0})
         if vector is None:
             raise ValueError("group search needs text or image")
 
-        raw = self.client.query_points_groups(
-            collection_name=self.dense_collection,
-            group_by=req.group_by or "asset_id",
-            query=vector,
-            using=req.using,
-            limit=req.limit,
-            group_size=1,
-            query_filter=_build_filter(req),
-            with_payload=True,
-        )
+        with _span(
+            "group",
+            span_type="RETRIEVER",
+            **{
+                "search.using": req.using,
+                "search.group_by": req.group_by or "asset_id",
+                "search.limit": req.limit,
+            },
+        ) as span:
+            raw = self.client.query_points_groups(
+                collection_name=self.dense_collection,
+                group_by=req.group_by or "asset_id",
+                query=vector,
+                using=req.using,
+                limit=req.limit,
+                group_size=1,
+                query_filter=_build_filter(req),
+                with_payload=True,
+            )
+            _annotate(
+                span,
+                {
+                    "search.hit_ids": [g.hits[0].id for g in raw.groups if g.hits],
+                    "search.groups": len(raw.groups),
+                },
+            )
         return SearchResponse(
             hits=_to_hits([g.hits[0] for g in raw.groups], "group"),
             strategy="group",
