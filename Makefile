@@ -103,6 +103,14 @@ setup: ## Create the Qdrant collections and indexes
 ingest: ## Embed and index the dataset (LIMIT=1000)
 	$(PY) -m mmsearch.cli index --limit $(LIMIT)
 
+.PHONY: ingest-skip
+ingest-skip: ## Ingest new assets only, skipping existing points (LIMIT=1000)
+	$(PY) -m mmsearch.cli index --limit $(LIMIT) --skip-existing
+
+.PHONY: ingest-prune
+ingest-prune: ## Ingest new assets, then delete stale points not refreshed (LIMIT=1000)
+	$(PY) -m mmsearch.cli index --limit $(LIMIT) --skip-existing --prune
+
 .PHONY: reindex
 reindex: setup ingest ## Recreate collections and re-index from scratch
 

@@ -180,72 +180,135 @@ def load_asset(asset_id: str) -> Asset:
 
 def index_assets(
     client: QdrantClient,
-    assets: list[Asset],
+    assets,
     encoder,
     *,
     dense_collection: str,
     rerank_collection: str | None = None,
     colbert=None,
     batch_size: int = 64,
+    skip_existing: bool = False,
+    prune: bool = False,
 ) -> dict:
-    """Embed and upload assets.
+    """Embed and upload assets (lazy iterator, not materialised in RAM).
 
-    The dense collection gets two named vectors per point (shared space and
-    text-only space); the rerank collection gets one multivector per point.
+    The dense collection gets two named vectors per point; the rerank
+    collection gets one multivector per point.
     """
-    stats = {"indexed": 0, "skipped": 0, "seconds": 0.0}
+    stats = {"indexed": 0, "skipped": 0, "pruned": 0, "deleted_stale": 0, "seconds": 0.0}
     started = time.perf_counter()
 
-    for start in range(0, len(assets), batch_size):
-        chunk = assets[start : start + batch_size]
+    # Scroll existing point ids once, when needed for skip/prune.
+    existing_ids: set[str] = set()
+    if skip_existing or prune:
+        offset = 0
+        while True:
+            results = client.scroll(
+                collection_name=dense_collection,
+                offset=offset,
+                limit=1000,
+                with_payload=True,
+            )[0]
+            if not results:
+                break
+            for p in results:
+                aid = p.payload.get("asset_id") if p.payload else None
+                if aid:
+                    existing_ids.add(aid)
+            offset += len(results)
+            if len(results) < 1000:
+                break
+        log.info("existing points in %s: %d", dense_collection, len(existing_ids))
 
-        # The shared space needs the *image* tower for images and the *text*
-        # tower for text; both land in the same space, so a text query can
-        # match an image vector.
+    new_ids: set[str] = set()
+    chunk: list[Asset] = []
+
+    def flush():
+        if not chunk:
+            return
         img_vecs = encoder.encode_images([a.image for a in chunk])
         txt_vecs = encoder.encode_text([a.caption for a in chunk])
-
-        points = [
-            models.PointStruct(
-                id=_point_id(a.asset_id),
-                vector={
-                    "siglip": img_vecs[i].tolist(),
-                    "siglip_text": txt_vecs[i].tolist(),
-                },
-                payload={
-                    "asset_id": a.asset_id,
-                    "caption": a.caption,
-                    "modality": "image",
-                    "source": a.source,
-                    "tags": a.tags,
-                    "width": a.width,
-                    "height": a.height,
-                    "bytes": 0,
-                    "created_at": a.created_at,
-                },
-            )
-            for i, a in enumerate(chunk)
-        ]
-        client.upsert(collection_name=dense_collection, points=points, wait=True)
-        stats["indexed"] += len(points)
-
-        if rerank_collection and colbert is not None:
-            mats = colbert.embed_documents([a.caption for a in chunk])
-            rerank_points = [
+        points = []
+        for i, a in enumerate(chunk):
+            if skip_existing and a.asset_id in existing_ids:
+                stats["skipped"] += 1
+                continue
+            new_ids.add(a.asset_id)
+            pid = _point_id(a.asset_id)
+            points.append(
                 models.PointStruct(
-                    id=_point_id(a.asset_id),
-                    vector={"colbert": m.tolist()},
-                    payload={"asset_id": a.asset_id},
+                    id=pid,
+                    vector={
+                        "siglip": img_vecs[i].tolist(),
+                        "siglip_text": txt_vecs[i].tolist(),
+                    },
+                    payload={
+                        "asset_id": a.asset_id,
+                        "caption": a.caption,
+                        "modality": "image",
+                        "source": a.source,
+                        "tags": a.tags,
+                        "width": a.width,
+                        "height": a.height,
+                        "bytes": 0,
+                        "created_at": a.created_at,
+                    },
                 )
-                for a, m in zip(chunk, mats, strict=True)
-            ]
-            client.upsert(collection_name=rerank_collection, points=rerank_points, wait=True)
+            )
+            stats["indexed"] += 1
+        if points:
+            client.upsert(collection_name=dense_collection, points=points, wait=True)
 
-        if start % (batch_size * 10) == 0:
-            log.info("indexed %d/%d", stats["indexed"], len(assets))
+        if rerank_collection and colbert is not None and chunk:
+            rerank_pts = []
+            for a in chunk:
+                if skip_existing and a.asset_id in existing_ids:
+                    continue
+                rerank_pts.append(a)
+            if rerank_pts:
+                mats = colbert.embed_documents([a.caption for a in rerank_pts])
+                rerank_points = [
+                    models.PointStruct(
+                        id=_point_id(a.asset_id),
+                        vector={"colbert": m.tolist()},
+                        payload={"asset_id": a.asset_id},
+                    )
+                    for a, m in zip(rerank_pts, mats, strict=True)
+                ]
+                client.upsert(collection_name=rerank_collection, points=rerank_points, wait=True)
+        chunk.clear()
+
+    for a in assets:
+        chunk.append(a)
+        if len(chunk) >= batch_size:
+            flush()
+    flush()
+
+    # Prune stale points not refreshed this run.
+    if prune:
+        stale = existing_ids - new_ids
+        for aid in stale:
+            try:
+                client.delete_point(
+                    collection_name=dense_collection,
+                    point_id=_point_id(aid),
+                )
+                stats["deleted_stale"] += 1
+            except Exception as exc:
+                log.warning("prune failed for %s: %s", aid, exc)
+        if rerank_collection:
+            for aid in stale:
+                try:
+                    client.delete_point(collection_name=rerank_collection, point_id=_point_id(aid))
+                except Exception:
+                    pass
+        log.info("pruned %d stale points", stats["deleted_stale"])
 
     stats["seconds"] = time.perf_counter() - started
-    log.info("indexed %d assets in %.1fs", stats["indexed"], stats["seconds"])
+    log.info(
+        "indexed %d assets (%d skipped, %d pruned) in %.1fs",
+        stats["indexed"], stats["skipped"], stats["deleted_stale"], stats["seconds"],
+    )
     return stats
 
 

@@ -98,11 +98,13 @@ def cmd_index(args) -> int:
 
     stats = index_assets(
         client,
-        assets,
+        load_assets(s.dataset, s.dataset_split, args.limit),
         encoder,
         dense_collection=s.dense_collection,
         rerank_collection=s.rerank_collection if colbert else None,
         colbert=colbert,
+        skip_existing=args.skip_existing,
+        prune=args.prune,
     )
     print(json.dumps(stats, indent=2))
     return 0
@@ -356,6 +358,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("index", help="ingest and embed a dataset")
     p.add_argument("--limit", type=int, default=2000)
     p.add_argument("--no-rerank", action="store_true")
+    p.add_argument(
+        "--skip-existing",
+        action="store_true",
+        help="skip assets already present in the dense collection (lazy, saves RAM)",
+    )
+    p.add_argument(
+        "--prune",
+        action="store_true",
+        help="delete stale points whose asset_id is not in the indexed batch",
+    )
     p.set_defaults(func=cmd_index)
 
     p = sub.add_parser("search", help="query the index")
